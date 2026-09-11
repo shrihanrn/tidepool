@@ -92,6 +92,10 @@ file per profile, sitting on your machine and nowhere else.
   the original positioning + reasoning doc.
 - [`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) — how to register
   the extension ↔ app bridge locally for testing.
+- [`docs/COFOUNDER_SETUP.md`](docs/COFOUNDER_SETUP.md) (macOS) /
+  [`docs/COFOUNDER_SETUP_WINDOWS.md`](docs/COFOUNDER_SETUP_WINDOWS.md)
+  (Windows) — hand one of these to a new machine and let Claude Code
+  drive setup.
 
 ## Development 🛠️
 

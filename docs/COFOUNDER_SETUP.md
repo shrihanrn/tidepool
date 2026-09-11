@@ -1,9 +1,11 @@
-# Tidepool — Cofounder Setup Instructions
+# Tidepool — Cofounder Setup Instructions (macOS)
 
 If you're reading this, welcome to Tidepool. This document is meant to be handed
 directly to Claude (in Claude Code, on your desktop) so it can get your machine set
 up from scratch. You don't need any coding experience — just follow the steps
 below, and let Claude do the work.
+
+On Windows? Use [`COFOUNDER_SETUP_WINDOWS.md`](COFOUNDER_SETUP_WINDOWS.md) instead — same steps, different tools underneath.
 
 ---
 
