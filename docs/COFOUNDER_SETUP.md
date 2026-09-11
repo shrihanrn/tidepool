@@ -1,0 +1,151 @@
+# Tidepool — Cofounder Setup Instructions
+
+If you're reading this, welcome to Tidepool. This document is meant to be handed
+directly to Claude (in Claude Code, on your desktop) so it can get your machine set
+up from scratch. You don't need any coding experience — just follow the steps
+below, and let Claude do the work.
+
+---
+
+## Step 0: How to use this document
+
+1. Open Claude Code on your desktop (the app, or the VS Code extension — either works).
+2. Paste this entire document into the chat as your first message.
+3. Add one line at the top: **"Please follow these setup instructions for me, one step at a time, checking in before anything risky."**
+4. Let Claude run the commands. It will ask you before doing anything that could overwrite files or install things system-wide — just say yes when it looks reasonable.
+
+---
+
+## Step 1: Clone the repository
+
+Ask Claude to run:
+
+```bash
+cd ~/Desktop
+git clone https://github.com/shrihanrn/tidepool.git
+```
+
+This downloads the project into `~/Desktop/tidepool`. Everything else happens
+inside that folder.
+
+---
+
+## Step 2: Read the project context first
+
+Before writing or changing anything, Claude should read:
+
+- `docs/tidepool-cofounder-brief.pdf` — the product brief (what we're building and why)
+- `docs/SPEC.md` — the technical spec
+
+Tell Claude: **"Read the brief and spec in the docs folder before doing anything else, so you understand the product."**
+
+---
+
+## Step 3: Install the required tools
+
+Tidepool has three parts, each needing different tools. Ask Claude to check what's
+already installed, and install anything missing:
+
+### Homebrew (macOS package manager — if not already installed)
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+### Rust (for the engine and the Tauri app's backend)
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+Restart your terminal after this, or ask Claude to run `source "$HOME/.cargo/env"`.
+
+### Node.js and npm (for the Tauri app's frontend)
+```bash
+brew install node
+```
+
+### Xcode Command Line Tools (macOS build tools, needed by Tauri)
+```bash
+xcode-select --install
+```
+
+Ask Claude to verify everything installed correctly:
+```bash
+cargo --version
+node -v
+npm -v
+```
+
+If any of these commands say "command not found," tell Claude and it will help
+troubleshoot (usually it just means restarting the terminal, or that the install
+step above needs to be re-run).
+
+---
+
+## Step 4: Install project dependencies
+
+Once the tools above are installed, ask Claude to run:
+
+```bash
+cd ~/Desktop/tidepool/app
+npm install
+```
+
+This pulls in the frontend dependencies for the Tauri app specifically. It only
+needs to be run inside the `app` folder — not the repo root.
+
+---
+
+## Step 5: Verify everything builds
+
+Ask Claude to confirm the Rust pieces compile correctly:
+
+```bash
+cd ~/Desktop/tidepool/engine
+cargo build
+```
+
+```bash
+cd ~/Desktop/tidepool/app/src-tauri
+cargo build
+```
+
+Both should finish with `Finished` and no errors. If something fails, paste the
+error back to Claude — this almost always means a missing tool from Step 3.
+
+---
+
+## Step 6: Set up your editor (VS Code + Claude Code)
+
+1. Install [VS Code](https://code.visualstudio.com/) if you don't have it.
+2. Open VS Code, go to Extensions (`Cmd+Shift+X`), search for **"Claude Code"**, and install the official extension.
+3. In VS Code: `File > Open Folder` → select `~/Desktop/tidepool`.
+4. Open the Claude Code panel inside VS Code. This gives you the same chat experience, but Claude can now see and edit the project files directly.
+
+Tip: if the side panel feels cramped, you can pop it into its own window —
+right-click the Claude Code tab and look for "Move into New Window," or use
+`Cmd+Shift+P` and search "Move Editor into New Window."
+
+---
+
+## Step 7: Confirm you're ready to build
+
+At this point you should have:
+
+- [ ] The repo cloned to `~/Desktop/tidepool`
+- [ ] Rust, Node, and Xcode tools installed
+- [ ] `npm install` completed in `app/`
+- [ ] Both `cargo build` commands succeeding
+- [ ] VS Code open on the project with Claude Code running
+
+Once all of that is true, tell Claude: **"I'm set up — what should we build first?"**
+and it can pick up from the current project state (check `docs/SPEC.md` and the
+existing `engine/`, `extension/`, and `app/` folders for what's already been
+scaffolded).
+
+---
+
+## A note on how to work with Claude here
+
+- You don't need to know how to code. Describe what you want in plain English, and let Claude write it.
+- Review what Claude changes before agreeing to anything that pushes to GitHub, deletes files, or installs new system-level tools — it will ask first.
+- If something looks wrong when you run the app, just describe what you saw (e.g. "it put my email tab in the wrong group") — that's specific enough for Claude to act on.
+- Ask Claude to explain any command before running it if you're unsure what it does.
