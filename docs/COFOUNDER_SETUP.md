@@ -39,6 +39,12 @@ Before writing or changing anything, Claude should read:
 
 Tell Claude: **"Read the brief and spec in the docs folder before doing anything else, so you understand the product."**
 
+There's also a `CLAUDE.md` file at the repo root — you don't need to read
+it yourself, Claude Code loads it automatically at the start of every
+session in this repo. It's orientation notes for Claude (architecture
+decisions, where things live, current build status), kept up to date as
+the project grows.
+
 ---
 
 ## Step 3: Install the required tools
@@ -113,7 +119,29 @@ error back to Claude — this almost always means a missing tool from Step 3.
 
 ---
 
-## Step 6: Set up your editor (VS Code + Claude Code)
+## Step 6: Connect the browser extension to the app (optional for now)
+
+This step is only needed if you want to see real tab-switching data flow
+into the local database — it's not required to write code or build the
+other pieces. Skip it for now if you just want to get set up and come
+back to it later.
+
+Tell Claude: **"Walk me through docs/NATIVE_MESSAGING.md to connect the
+extension to the app on my machine."** That file has the exact steps:
+loading the extension into Chrome, getting its assigned ID, filling in
+the bridge's config file with your machine's paths, and registering it
+with Chrome. It also explains how to verify it worked (switching tabs and
+checking that real rows show up in the local SQLite database).
+
+This is a manual, per-machine step for everyone on the team right now —
+each person's extension gets a different ID and each machine has a
+different file path, so this can't be done once and shared. `SPEC.md`
+calls for a real installer to automate this eventually; it doesn't exist
+yet.
+
+---
+
+## Step 7: Set up your editor (VS Code + Claude Code)
 
 1. Install [VS Code](https://code.visualstudio.com/) if you don't have it.
 2. Open VS Code, go to Extensions (`Cmd+Shift+X`), search for **"Claude Code"**, and install the official extension.
@@ -126,7 +154,7 @@ right-click the Claude Code tab and look for "Move into New Window," or use
 
 ---
 
-## Step 7: Confirm you're ready to build
+## Step 8: Confirm you're ready to build
 
 At this point you should have:
 
@@ -134,12 +162,14 @@ At this point you should have:
 - [ ] Rust, Node, and Xcode tools installed
 - [ ] `npm install` completed in `app/`
 - [ ] Both `cargo build` commands succeeding
+- [ ] The native messaging bridge connected (Step 6) — optional, only if
+      you want to see live browser data
 - [ ] VS Code open on the project with Claude Code running
 
 Once all of that is true, tell Claude: **"I'm set up — what should we build first?"**
-and it can pick up from the current project state (check `docs/SPEC.md` and the
-existing `engine/`, `extension/`, and `app/` folders for what's already been
-scaffolded).
+and it can pick up from the current project state — `CLAUDE.md` (loaded
+automatically) and `docs/SPEC.md` §14 describe exactly what's built so
+far and what's next in the build order.
 
 ---
 

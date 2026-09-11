@@ -57,15 +57,27 @@ building a second product.
 
 ## Status 🚧
 
-Early scaffold, nothing real built yet. `app/` is still the default Tauri
-template, `engine/` is an empty crate, `extension/` is an unwired
-Manifest V3 stub. None of the stuff described above exists in code yet —
-this README describes where it's headed.
+**Step 1 of `SPEC.md` §14 is done:** schema, rollup job, and the native
+messaging bridge skeleton, no UI yet. Concretely:
 
-Per the build order in `docs/SPEC.md` §14: schema, rollup job, and the
-native messaging bridge come first, no UI. Behavioral logging is the moat,
-and every day it isn't running is data we can't get back. UI comes dead
-last, once the engine has real logged data to work against.
+- `engine/` — real SQLite schema (§4.1), a tested 30-day rollup job
+  (§4.2), and target-identity hashing. Not a stub anymore.
+- `app/src-tauri` — a `tidepool-native-host` binary implementing Chrome's
+  actual native messaging wire protocol (length-prefixed frames, not the
+  newline-delimited placeholder `SPEC.md` §7 originally sketched), wired
+  to the same storage layer as the GUI app.
+- `extension/` — sends real focus events (tab, title, dwell time) to the
+  native host over `chrome.runtime.connectNative`.
+
+Verified end-to-end with a simulated Chrome message → a real row landing
+in SQLite. See [`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) for
+the one manual step needed to register the bridge locally (this becomes
+automatic once there's a real installer).
+
+Still ahead, in order per §14: the app-side sensor (app focus/idle, no
+extension dependency), then the actual engine (graph, decay, tiers,
+clustering — built against real logged data, not fixtures), then actions,
+then UI. UI is deliberately last.
 
 ## Privacy 🔒
 
@@ -78,6 +90,8 @@ file per profile, sitting on your machine and nowhere else.
   panel behavior, notification rules, build order.
 - [`docs/tidepool-cofounder-brief.pdf`](docs/tidepool-cofounder-brief.pdf) —
   the original positioning + reasoning doc.
+- [`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) — how to register
+  the extension ↔ app bridge locally for testing.
 
 ## Development 🛠️
 

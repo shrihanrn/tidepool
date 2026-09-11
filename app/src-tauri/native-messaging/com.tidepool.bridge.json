@@ -1,0 +1,9 @@
+{
+  "name": "com.tidepool.bridge",
+  "description": "Tidepool native messaging bridge",
+  "path": "<ABSOLUTE_PATH_TO_BINARY>",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://<EXTENSION_ID>/"
+  ]
+}
