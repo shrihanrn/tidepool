@@ -160,26 +160,14 @@ If something fails, paste the error back to Claude — this almost always
 means a missing tool from Step 3 (most often the C++ Build Tools workload
 for the Rust side).
 
-**Known gap on Windows right now**: the engine's socket server (what the
-app and the browser extension both talk to) only has a Unix-socket
-implementation so far — the Windows named-pipe equivalent isn't built yet
-(tracked as an open item in `docs/MIGRATION-python-engine.md` §2.3). The
-engine's own tests above will still pass, since they don't depend on
-that. But running the full app on Windows and expecting live browser data
-to land in the database won't work yet — that part is currently
-verified on macOS only. Don't spend time debugging this as if it's a
-setup mistake; it's a known, unbuilt piece.
-
 ---
 
-## Step 6: Connect the browser extension to the app (optional for now, and currently macOS-only)
+## Step 6: Connect the browser extension to the app (optional for now)
 
 This step is only needed if you want to see real tab-switching data flow
 into the local database — it's not required to write code or build the
 other pieces. Skip it for now if you just want to get set up and come
-back to it later. **As of now this doesn't work end-to-end on Windows**
-(see the known gap noted in Step 5) — the extension registration itself
-will work, but the engine won't be able to receive anything from it yet.
+back to it later.
 
 Tell Claude: **"Walk me through docs/NATIVE_MESSAGING.md to connect the
 extension to the app on my machine."** That file covers both platforms —
@@ -219,12 +207,9 @@ At this point you should have:
 - [ ] `npm install` completed in `app\`
 - [ ] Engine tests passing (`engine\`, inside its `.venv`)
 - [ ] `cargo build` succeeding in `app\src-tauri`
+- [ ] The native messaging bridge connected (Step 6) — optional, only if
+      you want to see live browser data
 - [ ] VS Code open on the project with Claude Code running
-
-Step 6 (connecting the browser extension) is not listed here as a
-prerequisite — per the known gap above, live browser data doesn't work
-end-to-end on Windows yet, so there's nothing to verify there until that
-lands.
 
 Once all of that is true, tell Claude: **"I'm set up — what should we build first?"**
 and it can pick up from the current project state — `CLAUDE.md` (loaded

@@ -88,10 +88,10 @@ engine has two independent kinds of client, not one:
 ```
 extension (TS) ──bridge 1, wire contract unchanged──▶ native_host.rs (Rust)
                                                               │
-                                                     bridge 2, local socket
+                                              bridge 2, TCP 127.0.0.1 (§2.4)
                                                               │
                                                               ▼
-Tauri GUI app (Rust) ──bridge 2, same local socket──▶  engine (Python)
+Tauri GUI app (Rust) ──bridge 2, same port──▶          engine (Python)
                                                               │
                                                               ▼
                                                     SQLite (single owner)
@@ -163,12 +163,13 @@ there is no parent-child relationship to carry a stdio pipe between them.
 The original version of this document didn't address this because it only
 considered the GUI app as bridge 2's client.
 
-**The decision**: the Python engine listens on a local **Unix domain
-socket** on macOS, and a local **named pipe** on Windows, at a fixed,
-well-known path. Both the Tauri GUI app and every `native_host.rs`
-instance connect to it as independent peer clients. The engine must
-support multiple concurrent client connections. Message shapes (§3) are
-unchanged — this is a transport-layer decision, not a protocol change.
+**The decision (superseded by §2.4 below)**: the Python engine listens on
+a local **Unix domain socket** on macOS, and a local **named pipe** on
+Windows, at a fixed, well-known path. Both the Tauri GUI app and every
+`native_host.rs` instance connect to it as independent peer clients. The
+engine must support multiple concurrent client connections. Message
+shapes (§3) are unchanged — this is a transport-layer decision, not a
+protocol change.
 
 **Why not route `native_host.rs` through the GUI app instead** (the other
 option considered): it doesn't remove the need for a local socket, it
@@ -199,19 +200,55 @@ application observation at all, so "the app needs to be running for
 Tidepool to do anything" was already true. It was just invisible before,
 because the app and the engine were one binary.
 
-**OPEN**: exact Python library for the socket server — likely `asyncio`'s
-built-in Unix socket support on macOS, with a separate code path for
-Windows named pipes (asyncio's story there is weaker; may need `pywin32`
-or a cross-platform library). Resolve this during implementation of §4
-step 4, not before.
+**This OPEN item is resolved by §2.4** — the Unix-socket/named-pipe split
+this section describes was replaced with a single cross-platform
+transport before the Windows side was ever built.
+
+### 2.4 Revision: bridge 2 is a loopback TCP socket, not Unix socket / named pipe
+
+Found while implementing §4 step 4 — the plan in §2.3 above was to build
+a Unix domain socket on macOS now and a Windows named pipe later. Before
+writing the Windows half, it became clear that split was solving a
+problem that doesn't need solving: nothing about bridge 2 needs a
+filesystem-backed socket or Windows IPC primitive specifically, it just
+needs *some* channel two independent local processes can both connect to
+as peers. A plain TCP socket bound to `127.0.0.1` does exactly that, with
+identical code on every OS.
+
+**The decision**: the engine listens on `127.0.0.1:47823` (an arbitrary
+fixed port, chosen once). Both the Tauri GUI app and every
+`native_host.rs` instance connect to it the same way §2.3 already
+specified — as independent peer clients, same message shapes (§3),
+same "engine owns SQLite" rule (§2.1). Only the transport changed.
+
+**Why this is a strict improvement, not just a shortcut**:
+- No `#[cfg(unix)]`/`#[cfg(windows)]` split in `native_host.rs` — one
+  `TcpStream`, one code path, works everywhere Rust's standard library
+  runs.
+- No separate Windows code path in the engine either — `asyncio.start_server`
+  is fully cross-platform, unlike its Unix-socket-specific sibling.
+- Removes the Windows gap entirely instead of requiring someone to write
+  and test Windows-native-API code (`pywin32` or raw named-pipe calls)
+  neither the original implementer nor anyone without a Windows machine
+  in front of them could easily verify.
+
+**On exposure**: a TCP port on `127.0.0.1` is technically reachable by
+any local process on the machine that knows the port number, whereas a
+Unix socket file can be restricted by filesystem permissions to the
+current user. In practice this isn't a meaningfully different threat
+model for Tidepool specifically — it's a single-user local desktop app
+with no multi-tenant/shared-machine story in scope anywhere in `SPEC.md`,
+and the port isn't exposed to the network (bound to loopback only, never
+`0.0.0.0`). Revisit if that stops being true — e.g. if Tidepool is ever
+used in a shared-machine context, which nothing currently plans for.
 
 ## 3. Bridge 2 protocol: engine ↔ its two clients
 
 Same message style as bridge 1 (§7 in `SPEC.md`) for consistency —
-newline-delimited JSON, now carried over the local socket described in
-§2.3 rather than stdio. Both the Tauri GUI app and `native_host.rs` speak
-this same protocol to the engine as independent clients. Neither client
-ever makes engine-level decisions; they report and request.
+newline-delimited JSON, now carried over the TCP socket described in §2.4
+rather than stdio. Both the Tauri GUI app and `native_host.rs` speak this
+same protocol to the engine as independent clients. Neither client ever
+makes engine-level decisions; they report and request.
 
 ```jsonc
 // Either client → Engine
@@ -312,7 +349,7 @@ engine/
     sessions.py        # §10 session detection and restore-plan building
     rules.py          # §5.1 Tier 1 learned rules
     observations.py   # §8 observation generation, notification gating
-    bridge.py         # socket protocol handler, §2.3/§3 above
+    bridge.py         # socket protocol handler, §2.4/§3 above
     main.py           # entrypoint spawned by the Rust shell
   tests/
 ```

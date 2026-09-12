@@ -49,10 +49,10 @@ Three processes at runtime, not three linked libraries:
 ```
 extension (TS) ──bridge 1, length-prefixed stdio──▶ native_host.rs (Rust)
                                                               │
-                                                     bridge 2, Unix socket
+                                                  bridge 2, TCP 127.0.0.1:47823
                                                               │
                                                               ▼
-Tauri GUI app (Rust) ──bridge 2, same socket──▶        engine (Python)
+Tauri GUI app (Rust) ──bridge 2, same port──▶          engine (Python)
                                                               │
                                                               ▼
                                                     SQLite (sole owner)
@@ -150,14 +150,18 @@ handles this framing on the extension side automatically; only
 `native_host.rs` has to implement it by hand.
 
 **Bridge 2** (`native_host.rs` ↔ engine, and separately GUI app ↔
-engine; `docs/MIGRATION-python-engine.md` §2.3/§3): a local Unix domain
-socket at `<data_dir>/Tidepool/engine.sock` (Windows named-pipe transport
-is **not implemented** — explicitly marked OPEN in the migration doc; the
-engine and `native_host.rs` both raise/return a clear "not implemented"
-rather than silently failing if run on Windows today). Framing here is
-genuinely newline-delimited JSON, one object per line — safe to keep
-simple because this is a transport both ends fully control, unlike bridge
-1's Chrome-imposed format.
+engine; `docs/MIGRATION-python-engine.md` §2.3/§2.4/§3): a loopback TCP
+socket, `127.0.0.1:47823` (the port is a fixed constant hardcoded
+identically on both sides — `PORT` in `engine/tidepool_engine/bridge.py`,
+`ENGINE_PORT` in `native_host.rs` — since the two languages share no code
+to read it from a common place). §2.3 originally specced this as a Unix
+domain socket / Windows named pipe; §2.4 revised that to plain TCP before
+the Windows side was ever built, specifically because it needs zero
+platform-specific code on either end — no `#[cfg(unix)]`/`#[cfg(windows)]`
+split in Rust, no separate asyncio code path in Python. Framing is
+newline-delimited JSON, one object per line — safe to keep simple because
+this is a transport both ends fully control, unlike bridge 1's
+Chrome-imposed format.
 
 **What `native_host.rs` actually does now**: almost pure translation.
 Unwrap Chrome's length-prefixed frame → parse just enough to confirm it's
@@ -170,12 +174,12 @@ moved into the engine's `handle_message`/`handle_event` in
 `engine/tidepool_engine/bridge.py`.
 
 **Engine-not-running is a real, expected state, not a bug**: if the
-Tidepool app isn't running, the engine isn't running, and the socket
-doesn't exist. `native_host.rs` detects this (a failed/lost connection)
-and responds to the extension with `{"type": "error", "message":
-"tidepool engine not running"}` rather than crashing or hanging Chrome.
-This didn't exist as a failure mode before the migration, because the
-app and the engine used to be one binary.
+Tidepool app isn't running, the engine isn't running, and nothing is
+listening on port 47823. `native_host.rs` detects this (a failed/refused
+connection) and responds to the extension with `{"type": "error",
+"message": "tidepool engine not running"}` rather than crashing or
+hanging Chrome. This didn't exist as a failure mode before the migration,
+because the app and the engine used to be one binary.
 
 Registering the bridge with Chrome locally is still a manual, per-machine
 step (needs your `native_host.rs` binary's absolute path) — see
@@ -259,11 +263,12 @@ or session detection exists in any language. That's step 3 of the overall
 build order above, unstarted, same as it was before the migration — the
 migration ported what existed, it didn't invent what was never built.
 
-Windows: the bridge-2 named-pipe transport is not implemented (`native_host.rs`
-and the engine both fail fast with a clear message if this is hit on
-Windows). Windows bridge-1 behavior (native messaging registration,
-`docs/COFOUNDER_SETUP_WINDOWS.md`) is unaffected and should still work;
-only bridge 2 has a real platform gap right now.
+Windows: bridge 2 is a loopback TCP socket (§2.4), which needs no
+platform-specific code — the earlier Unix-socket/named-pipe design (§2.3)
+would have needed a real Windows implementation that was never built, but
+that whole problem no longer exists. Not yet verified on an actual
+Windows machine, but nothing in bridge 2 is platform-conditional anymore,
+unlike the code it replaced.
 
 `app/src/` (the actual UI) is still Tauri's default template — do not
 assume any panel, onboarding flow, or visual design from `SPEC.md` §6

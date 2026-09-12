@@ -4,6 +4,16 @@ connect to this as independent peer clients -- neither is a child process
 of the engine or of each other, which is why this is a socket rather than
 stdio (stdio only connects a process to its direct parent).
 
+Transport: a plain TCP socket on 127.0.0.1, not a Unix domain socket /
+Windows named pipe. §2.3's original text chose the latter and explicitly
+left the exact Windows implementation as OPEN; this revises that choice
+before the Windows side was ever built, once it became clear the whole
+Windows-specific code path is unnecessary -- a loopback TCP socket is
+identical code on every OS, needs no `#[cfg(unix)]`/`#[cfg(windows)]`
+split in native_host.rs, and has the same effective exposure as a Unix
+socket for this use case (both are reachable only from this machine;
+Tidepool's whole threat model is already "local, single-user machine").
+
 Framing: newline-delimited JSON. One JSON object per line. This is a
 transport we fully control on both ends (unlike bridge 1, which has to
 match Chrome's own native-messaging wire format), so plain newline
@@ -21,16 +31,15 @@ import asyncio
 import json
 import sqlite3
 import sys
-from pathlib import Path
 from typing import Any, Optional
 
 from . import db, hashing
 
-SOCKET_NAME = "engine.sock"
-
-
-def socket_path() -> Path:
-    return db.data_dir() / SOCKET_NAME
+# Arbitrary, fixed, chosen once -- native_host.rs has this same number
+# hardcoded independently, since the two sides have no shared code to
+# read it from. If this ever needs to change, change it in both places.
+HOST = "127.0.0.1"
+PORT = 47823
 
 
 def _resolve_target(target: dict[str, Any]) -> tuple[db.TargetInput, Optional[str]]:
@@ -147,7 +156,7 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
 async def _handle_client(
     conn: sqlite3.Connection, profile_id: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
-    peer = writer.get_extra_info("peername") or "unix-client"
+    peer = writer.get_extra_info("peername") or "unknown-client"
     print(f"tidepool-engine: client connected ({peer})", file=sys.stderr)
     try:
         while True:
@@ -182,28 +191,13 @@ async def _handle_client(
         print(f"tidepool-engine: client disconnected ({peer})", file=sys.stderr)
 
 
-async def serve(conn: sqlite3.Connection, profile_id: str, path: Optional[Path] = None) -> None:
-    if sys.platform == "win32":
-        # SPEC.md's migration doc marks the Windows named-pipe transport
-        # as OPEN, to be resolved during implementation of this step --
-        # not silently skipped, just not yet built. asyncio's Unix
-        # socket support (used below) doesn't exist on Windows.
-        raise NotImplementedError(
-            "bridge 2 on Windows needs a named-pipe transport -- see "
-            "MIGRATION-python-engine.md §2.3's OPEN item. Not implemented yet."
-        )
+async def serve(conn: sqlite3.Connection, profile_id: str, port: Optional[int] = None) -> None:
+    bind_port = port if port is not None else PORT
 
-    path = path or socket_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        # Stale socket file from a previous run that didn't shut down
-        # cleanly -- asyncio's bind fails with "address already in use"
-        # otherwise.
-        path.unlink()
-
-    server = await asyncio.start_unix_server(
-        lambda r, w: _handle_client(conn, profile_id, r, w), path=str(path)
+    server = await asyncio.start_server(
+        lambda r, w: _handle_client(conn, profile_id, r, w), host=HOST, port=bind_port
     )
-    print(f"tidepool-engine: listening on {path}", file=sys.stderr)
+    actual_port = server.sockets[0].getsockname()[1]
+    print(f"tidepool-engine: listening on {HOST}:{actual_port}", file=sys.stderr)
     async with server:
         await server.serve_forever()
