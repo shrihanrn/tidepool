@@ -68,6 +68,27 @@ python -m tidepool_engine.main
    `<ABSOLUTE_PATH_TO_BINARY>` with the path from step 1. The
    `allowed_origins` ID is already correct and the same for everyone.
 
+   **Windows-specific trap**: a raw Windows path like
+   `C:\Users\you\...\tidepool-native-host.exe` pasted directly into the
+   JSON is **invalid JSON** — a single backslash starts a JSON escape
+   sequence, and `\U`, `\D` etc. aren't legal ones. Chrome will silently
+   fail to parse the manifest and report the host as simply not found, no
+   clear error anywhere. Use forward slashes instead (Windows accepts
+   them fine here): `C:/Users/you/.../tidepool-native-host.exe` — or
+   double every backslash if you'd rather keep native style:
+   `C:\\Users\\you\\...\\tidepool-native-host.exe`. Also confirm the path
+   ends in `.exe` — that's what `cargo build` produces on Windows.
+
+   Validate the file parses before going any further:
+   ```powershell
+   python -c "import json; print(json.load(open('com.tidepool.bridge.json')))"
+   ```
+   If that throws a `JSONDecodeError`, fix the path formatting above
+   before doing anything else — every other symptom (empty database,
+   nothing in the engine log, extension console showing no connection)
+   looks identical whether the real cause is this or something else, so
+   ruling this out first saves a lot of time chasing the wrong thing.
+
 4. **Register it with Chrome:**
 
    **macOS:**
@@ -112,3 +133,34 @@ cause is a typo in the binary path or extension ID in the manifest file).
 Also confirm the engine is actually running (see above) — a message
 whose response is `{"type": "error", "message": "tidepool engine not
 running"}` means the relay is fine and the engine just isn't up.
+
+## If it's still not working: isolate the binary from Chrome entirely
+
+Everything above involves Chrome, which makes failures hard to pin down
+— "nothing happens" could mean the manifest is malformed, the registry
+key is wrong, the binary won't launch, or the binary launches but can't
+reach the engine, and Chrome reports all of these identically (silence).
+
+Cut Chrome out of the loop with `scripts/test_native_host.py`, which
+sends the binary exactly what Chrome would send, directly:
+
+```bash
+# with the engine running (see above)
+python scripts/test_native_host.py app/src-tauri/target/debug/tidepool-native-host   # macOS
+python scripts/test_native_host.py app\src-tauri\target\debug\tidepool-native-host.exe   # Windows
+```
+
+- **Prints a real `ack` with a `target_id`**: the binary and its
+  connection to the engine both work correctly. The problem is entirely
+  in Chrome's registration of it — re-check the manifest JSON (the
+  backslash trap above is the most common cause) and the
+  registry key / `NativeMessagingHosts` folder placement.
+- **Prints `{"type": "error", "message": "tidepool engine not running"}`**:
+  the binary itself is fine — start the engine and try again.
+- **Fails to launch the binary at all** (an `OSError` before any
+  response): the path you gave the script is wrong, which means the
+  same path in the manifest is almost certainly wrong too.
+
+This one test tells you which side of the extension/binary boundary the
+problem is actually on, instead of guessing from Chrome-side symptoms
+that look the same for several different underlying causes.
