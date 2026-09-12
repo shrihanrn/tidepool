@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from tidepool_engine.db import DAY_MS, TargetInput, insert_event, migrate, now_ms, upsert_target
+from tidepool_engine.db import DAY_MS, MAX_TITLE_LENGTH, TargetInput, insert_event, migrate, now_ms, upsert_target
 from tidepool_engine.rollup import run_rollup
 
 
@@ -30,6 +30,16 @@ def test_upsert_target_reuses_row_for_same_url(conn):
 
     count = conn.execute("SELECT COUNT(*) FROM targets").fetchone()[0]
     assert count == 1
+
+
+def test_target_title_is_capped(conn):
+    long_title = "A" * (MAX_TITLE_LENGTH + 50)
+    target = TargetInput(kind="tab", title=long_title, url_hash="hash-long-title", domain="example.com")
+
+    target_id = upsert_target(conn, "test-profile", target)
+
+    stored_title = conn.execute("SELECT title FROM targets WHERE id = ?", (target_id,)).fetchone()[0]
+    assert len(stored_title) == MAX_TITLE_LENGTH
 
 
 def test_rollup_aggregates_old_events_and_deletes_raw_rows(conn):

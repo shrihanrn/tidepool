@@ -8,6 +8,15 @@ marked **OPEN** rather than guessed at.
 Read this whole document before writing code. Ask before deviating from any
 decision marked final — these were argued through, not assumed.
 
+**Amendment**: `docs/MIGRATION-python-engine.md` is a change order against
+this document — the engine (§5, referenced below as a Rust crate) has
+since moved to Python, run as its own process, reached over a local
+socket. That migration is implemented and verified. Everywhere this spec
+says the engine is a Rust crate linked in-process, read the migration doc
+instead for the current architecture; this spec's product/schema/behavior
+decisions (the tier system, scoring, panels, etc.) are unaffected and
+still authoritative.
+
 ---
 
 ## 1. What this is
@@ -60,6 +69,7 @@ store as a standalone product.
 ```
 tidepool/
   engine/          # Rust crate — graph, decay scoring, clustering, sessions, rules
+                   # (superseded: now Python, see docs/MIGRATION-python-engine.md)
   extension/       # TypeScript, Manifest V3, Chromium-based browsers
   app/             # Tauri v2 shell — native messaging bridge, OS integrations, UI host
   SPEC.md          # this file
@@ -245,7 +255,7 @@ shipping v1, doesn't block early development.
 
 ---
 
-## 5. The engine (Rust crate: `engine/`)
+## 5. The engine (`engine/` — originally specced as a Rust crate, now Python; see docs/MIGRATION-python-engine.md)
 
 One scoring system underlies both the browser and application surfaces —
 build it unified from day one, not as two graphs merged later.

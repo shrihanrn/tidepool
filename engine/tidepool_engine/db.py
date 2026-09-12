@@ -23,6 +23,7 @@ DAY_MS = 24 * 60 * 60 * 1000
 RETENTION_DAYS = 30
 
 VALID_TARGET_KINDS = ("tab", "app", "file")
+MAX_TITLE_LENGTH = 200
 
 
 def now_ms() -> int:
@@ -224,6 +225,11 @@ class TargetInput:
     def __post_init__(self) -> None:
         if self.kind not in VALID_TARGET_KINDS:
             raise ValueError(f"unknown target kind: {self.kind}")
+        # Some pages' full <title> (e.g. a repo name plus its whole
+        # description) run well past what's useful to display or worth
+        # storing -- cap it rather than let one page's title balloon a row.
+        if len(self.title) > MAX_TITLE_LENGTH:
+            self.title = self.title[:MAX_TITLE_LENGTH]
 
 
 def upsert_target(conn: sqlite3.Connection, profile_id: str, target: TargetInput) -> str:
