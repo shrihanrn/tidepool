@@ -170,18 +170,37 @@ other pieces. Skip it for now if you just want to get set up and come
 back to it later.
 
 Tell Claude: **"Walk me through docs/NATIVE_MESSAGING.md to connect the
-extension to the app on my machine."** That file covers both platforms —
-on Windows, the registration step uses the Windows Registry instead of a
-config folder, and Claude/the doc will walk you through the exact
-registry key. It also explains how to verify it worked (switching tabs
-and checking that real rows show up in the local SQLite database).
+extension to the app on my machine, following it step by step in the
+order it's written — don't skip ahead."** That document was rewritten
+after a previous Windows setup hit a long, confusing debugging session,
+and it's now specifically ordered to catch the most common failures
+early: it starts by confirming you're actually in Google Chrome and not
+Edge (an easy mix-up, since Edge also opens `chrome://extensions` but
+checks a completely different location for this), and it tests the
+built binary directly — with no browser involved at all — before ever
+touching Chrome's registration, so that if something's wrong, you find
+out which side of that boundary it's on immediately instead of guessing
+from a generic Chrome error later.
+
+**If something doesn't work on the first try, two rules that matter a
+lot here:**
+1. Have Claude follow the document's steps in order rather than jump to
+   whatever seems most likely — most of the time in that earlier
+   debugging session was lost to skipping ahead on a hunch.
+2. Always paste the actual, literal output of a command or an error
+   message here in the chat — not a description or summary of what it
+   showed. "It looks fine" and "here's the exact text: ..." can mean very
+   different things, and several dead ends earlier came specifically from
+   acting on a summary instead of the real text.
 
 This is a manual, per-machine step for everyone on the team right now —
 each machine has a different absolute file path for the built binary, so
 this can't be done once and shared. (The extension's ID itself is fixed
 and the same for everyone, so you won't need to look that part up.)
 `SPEC.md` calls for a real installer to automate this eventually; it
-doesn't exist yet.
+doesn't exist yet. **It's also genuinely optional** — if it's not working
+after a reasonable attempt, it's fine to set it aside and come back to it
+later; it doesn't block anything else in Step 8 below.
 
 ---
 

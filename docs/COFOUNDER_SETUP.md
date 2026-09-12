@@ -146,11 +146,18 @@ other pieces. Skip it for now if you just want to get set up and come
 back to it later.
 
 Tell Claude: **"Walk me through docs/NATIVE_MESSAGING.md to connect the
-extension to the app on my machine."** That file has the exact steps:
-loading the extension into Chrome, getting its assigned ID, filling in
-the bridge's config file with your machine's paths, and registering it
-with Chrome. It also explains how to verify it worked (switching tabs and
-checking that real rows show up in the local SQLite database).
+extension to the app on my machine, following it step by step in the
+order it's written — don't skip ahead."** That document is ordered
+specifically to catch the most common failures early and in isolation —
+it tests the built binary directly, with no browser involved, before
+ever touching Chrome's registration — so following it in order avoids a
+lot of time chasing symptoms that all look the same from Chrome's side.
+
+**If something doesn't work on the first try:** always have Claude paste
+the actual, literal output of a command or error message here in the
+chat — not a description or summary of what it showed. This has been the
+difference between a two-minute fix and a very long debugging session
+before.
 
 This is a manual, per-machine step for everyone on the team right now —
 each machine has a different absolute file path for the built binary, so
