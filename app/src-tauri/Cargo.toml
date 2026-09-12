@@ -26,8 +26,11 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tidepool-engine = { path = "../../engine" }
-rusqlite = "0.31"
+# engine/ is now a Python package (see MIGRATION-python-engine.md) --
+# this process no longer links its storage code directly, only reaches
+# it over the bridge-2 socket. `dirs` is needed independently here to
+# compute that socket's path the same way the Python side does.
+dirs = "5"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

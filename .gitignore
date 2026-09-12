@@ -1,2 +1,8 @@
 .DS_Store
-engine/target/
+
+# engine/ (Python, see docs/MIGRATION-python-engine.md)
+engine/.venv/
+engine/__pycache__/
+engine/**/__pycache__/
+engine/*.egg-info/
+engine/.pytest_cache/

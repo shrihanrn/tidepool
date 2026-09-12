@@ -1,54 +1,26 @@
-//! The native messaging bridge from SPEC.md §7.
+//! The native messaging bridge from SPEC.md §7 (bridge 1).
 //!
 //! Chrome spawns this binary as a subprocess when the extension calls
 //! `chrome.runtime.connectNative(...)`, and talks to it over stdin/stdout
 //! using Chrome's native messaging protocol: each message is a 4-byte
 //! length header (native byte order) followed by that many bytes of
-//! UTF-8 JSON. This is a real Chrome API constraint, not a style choice --
-//! SPEC.md §7 describes "newline-delimited JSON" as a starting proposal
-//! and explicitly marks the exact framing as OPEN pending real API
-//! constraints, so this implements what Chrome actually requires instead.
+//! UTF-8 JSON. This is a real Chrome API constraint, not a style choice.
 //!
-//! Per SPEC.md §7's non-negotiable principle: this process never decides
-//! anything. It reports events into storage and acks. Grouping decisions,
-//! scoring, and clustering are engine logic that runs elsewhere, later.
+//! Per MIGRATION-python-engine.md: this process no longer owns any
+//! storage. It used to call directly into a Rust engine crate
+//! (`storage::upsert_target`, `storage::insert_event`); now the engine is
+//! a separate Python process and the sole owner of the SQLite file. This
+//! binary's job is now purely translation: unwrap Chrome's length-prefixed
+//! framing, forward the JSON payload almost as-is to the engine over a
+//! local Unix socket (bridge 2, newline-delimited JSON), and translate
+//! the engine's response back into a length-prefixed reply for Chrome.
+//! Bridge 1's wire contract with the extension is unchanged by any of
+//! this -- only what happens internally between reading and replying.
 
-use serde::Deserialize;
 use std::io::{self, Read, Write};
-use tidepool_engine::{hash, storage};
+use std::path::PathBuf;
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum IncomingMessage {
-    Event {
-        kind: String,
-        target: IncomingTarget,
-        ts: i64,
-        duration_ms: Option<i64>,
-    },
-    RequestOrganize,
-    Correction {
-        action: String,
-        target_id: String,
-        // Not read yet -- corrections don't become rules (SPEC.md §5.1
-        // Tier 1) until that engine logic exists. Kept in the message
-        // shape now so the extension side doesn't need to change later.
-        #[allow(dead_code)]
-        from_group: Option<String>,
-        #[allow(dead_code)]
-        to_group: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-struct IncomingTarget {
-    kind: String, // "tab" | "app" | "file"
-    url: Option<String>,
-    title: String,
-    pinned: Option<bool>,
-    app_bundle_id: Option<String>,
-    file_path: Option<String>,
-}
+use platform::EngineClient;
 
 fn read_message(stdin: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
@@ -72,92 +44,90 @@ fn write_message(stdout: &mut impl Write, value: &serde_json::Value) -> io::Resu
     stdout.flush()
 }
 
-/// Builds the target-identity fields for `upsert_target`, hashing
-/// url/file_path per SPEC.md §4.1 rather than storing them raw.
-fn resolve_target<'a>(
-    incoming: &'a IncomingTarget,
-    url_hash: &'a mut Option<String>,
-    domain: &'a mut Option<String>,
-    file_path_hash: &'a mut Option<String>,
-) -> Result<storage::TargetKind, String> {
-    match incoming.kind.as_str() {
-        "tab" => {
-            let url = incoming
-                .url
-                .as_deref()
-                .ok_or("tab target missing url")?;
-            *url_hash = Some(hash::sha256_hex(&hash::normalize_url(url)));
-            *domain = hash::url_domain(url);
-            Ok(storage::TargetKind::Tab)
+/// Matches tidepool_engine.db.data_dir() / "engine.sock" on the Python
+/// side exactly -- both sides need to agree on this path independently
+/// since they're now separate languages with no shared code between them.
+fn engine_socket_path() -> PathBuf {
+    dirs::data_dir()
+        .expect("could not resolve platform data directory")
+        .join("Tidepool")
+        .join("engine.sock")
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    pub struct EngineClient {
+        reader: BufReader<UnixStream>,
+        write_stream: UnixStream,
+    }
+
+    impl EngineClient {
+        pub fn connect(path: &Path) -> io::Result<Self> {
+            let stream = UnixStream::connect(path)?;
+            let read_stream = stream.try_clone()?;
+            Ok(Self { reader: BufReader::new(read_stream), write_stream: stream })
         }
-        "app" => {
-            if incoming.app_bundle_id.is_none() {
-                return Err("app target missing app_bundle_id".to_string());
+
+        /// One request, one response -- matches how bridge 1 already
+        /// behaves with the extension, so this relay doesn't need to
+        /// track request/response correlation itself.
+        pub fn send(&mut self, value: &serde_json::Value) -> io::Result<serde_json::Value> {
+            let mut line = serde_json::to_string(value)?;
+            line.push('\n');
+            self.write_stream.write_all(line.as_bytes())?;
+            self.write_stream.flush()?;
+
+            let mut response_line = String::new();
+            let n = self.reader.read_line(&mut response_line)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "engine closed the connection"));
             }
-            Ok(storage::TargetKind::App)
+            serde_json::from_str(&response_line)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
         }
-        "file" => {
-            let path = incoming
-                .file_path
-                .as_deref()
-                .ok_or("file target missing file_path")?;
-            *file_path_hash = Some(hash::sha256_hex(path));
-            Ok(storage::TargetKind::File)
-        }
-        other => Err(format!("unknown target kind: {other}")),
     }
 }
 
-fn handle_event(
-    conn: &rusqlite::Connection,
-    profile_id: &str,
-    kind: &str,
-    target: &IncomingTarget,
-    ts: i64,
-    duration_ms: Option<i64>,
-) -> serde_json::Value {
-    let mut url_hash = None;
-    let mut domain = None;
-    let mut file_path_hash = None;
+#[cfg(windows)]
+mod platform {
+    use std::io;
+    use std::path::Path;
 
-    let target_kind = match resolve_target(target, &mut url_hash, &mut domain, &mut file_path_hash) {
-        Ok(k) => k,
-        Err(msg) => return serde_json::json!({ "type": "error", "message": msg }),
-    };
+    /// MIGRATION-python-engine.md §2.3 marks the Windows named-pipe
+    /// transport as OPEN, to be resolved during implementation -- not
+    /// silently skipped, just not built yet. Connecting always fails
+    /// honestly rather than pretending to support it.
+    pub struct EngineClient;
 
-    let input = storage::TargetInput {
-        kind: target_kind,
-        url_hash: url_hash.as_deref(),
-        domain: domain.as_deref(),
-        app_bundle_id: target.app_bundle_id.as_deref(),
-        file_path_hash: file_path_hash.as_deref(),
-        owning_app_bundle_id: None,
-        title: &target.title,
-        pinned: target.pinned.unwrap_or(false),
-    };
+    impl EngineClient {
+        pub fn connect(_path: &Path) -> io::Result<Self> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bridge 2 on Windows needs a named-pipe transport -- not implemented yet \
+                 (see MIGRATION-python-engine.md §2.3)",
+            ))
+        }
 
-    let target_id = match storage::upsert_target(conn, profile_id, &input) {
-        Ok(id) => id,
-        Err(e) => return serde_json::json!({ "type": "error", "message": e.to_string() }),
-    };
-
-    if let Err(e) = storage::insert_event(conn, profile_id, &target_id, kind, ts, duration_ms) {
-        return serde_json::json!({ "type": "error", "message": e.to_string() });
+        pub fn send(&mut self, _value: &serde_json::Value) -> io::Result<serde_json::Value> {
+            unreachable!("connect always fails on windows, so send is never reached")
+        }
     }
-
-    serde_json::json!({ "type": "ack", "target_id": target_id })
 }
 
 fn main() {
-    let profile_id = storage::default_profile_id().expect("failed to resolve default profile id");
-    let conn = storage::open(&profile_id).expect("failed to open/migrate db");
+    let socket_path = engine_socket_path();
+    let mut engine_client: Option<EngineClient> = None;
 
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
     let stdout = io::stdout();
     let mut stdout_lock = stdout.lock();
 
-    eprintln!("tidepool-native-host: connected, profile {profile_id}");
+    eprintln!("tidepool-native-host: ready, engine socket at {}", socket_path.display());
 
     loop {
         let raw = match read_message(&mut stdin_lock) {
@@ -172,22 +142,29 @@ fn main() {
             }
         };
 
-        let parsed: Result<IncomingMessage, _> = serde_json::from_slice(&raw);
+        let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&raw);
         let response = match parsed {
-            Ok(IncomingMessage::Event { kind, target, ts, duration_ms }) => {
-                handle_event(&conn, &profile_id, &kind, &target, ts, duration_ms)
-            }
-            Ok(IncomingMessage::RequestOrganize) => {
-                // Organize logic (SPEC.md §5) doesn't exist yet -- Step 1
-                // is proving events land in storage, not grouping them.
-                serde_json::json!({ "type": "error", "message": "organize not implemented yet" })
-            }
-            Ok(IncomingMessage::Correction { action, target_id, .. }) => {
-                // Corrections-as-rules (SPEC.md §5.1 Tier 1) is engine
-                // logic that doesn't exist yet either -- ack so the
-                // extension knows the message was received.
-                eprintln!("tidepool-native-host: received correction '{action}' for {target_id}, not yet persisted as a rule");
-                serde_json::json!({ "type": "ack" })
+            Ok(value) => {
+                if engine_client.is_none() {
+                    engine_client = EngineClient::connect(&socket_path).ok();
+                }
+                match engine_client.as_mut() {
+                    Some(client) => match client.send(&value) {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            eprintln!("tidepool-native-host: engine communication failed: {e}");
+                            // Force a fresh connection attempt next message
+                            // rather than repeatedly using a dead one.
+                            engine_client = None;
+                            serde_json::json!({ "type": "error", "message": "tidepool engine not running or unreachable" })
+                        }
+                    },
+                    // Engine availability (migration doc §2.3): if the app
+                    // isn't running, the engine isn't running, and the
+                    // socket doesn't exist. Respond with a not-ready state
+                    // rather than erroring or blocking the browser.
+                    None => serde_json::json!({ "type": "error", "message": "tidepool engine not running" }),
+                }
             }
             Err(e) => serde_json::json!({ "type": "error", "message": format!("bad message: {e}") }),
         };

@@ -44,40 +44,50 @@ brains (storage, scoring, decisions) live in the app itself.
 
 ```
 tidepool/
-  engine/          # Rust crate — graph, decay scoring, clustering, sessions, rules
+  engine/          # Python — schema, storage, rollup, decay/scoring (once built), the engine's socket server
   extension/       # TypeScript, Manifest V3, Chromium-based browsers
-  app/             # Tauri v2 shell — native messaging bridge, OS integrations, UI host
-  docs/            # SPEC.md (build spec) and the original cofounder brief
+  app/             # Tauri v2 shell — GUI process + native_host.rs (the extension-facing relay binary)
+  docs/            # SPEC.md, the Python migration doc, the cofounder brief, setup/bridge docs
 ```
 
-Three pieces, each independently ownable. The extension stays dumb on
-purpose — all the real logic lives in `engine/`, called from `app/` — so
-supporting another browser later just means writing a new sensor, not
-building a second product.
+Three independent **processes** at runtime, not three linked libraries.
+The engine (Python) is the sole owner of the SQLite file — neither Rust
+process touches it directly. The extension stays dumb on purpose, and so
+does `native_host.rs` now too: it's a thin relay between Chrome's wire
+format and the engine's socket, no storage logic of its own. See
+[`CLAUDE.md`](CLAUDE.md) for the full three-process diagram.
 
 ## Status 🚧
 
-**Step 1 of `SPEC.md` §14 is done:** schema, rollup job, and the native
-messaging bridge skeleton, no UI yet. Concretely:
+**Step 1 of `SPEC.md` §14 is done — and the engine has since moved from
+Rust to Python** (see [`docs/MIGRATION-python-engine.md`](docs/MIGRATION-python-engine.md)
+for the full reasoning: the original Rust choice depended on a teammate
+who's no longer on the project). Concretely, on the current architecture:
 
-- `engine/` — real SQLite schema (§4.1), a tested 30-day rollup job
-  (§4.2), and target-identity hashing. Not a stub anymore.
-- `app/src-tauri` — a `tidepool-native-host` binary implementing Chrome's
-  actual native messaging wire protocol (length-prefixed frames, not the
-  newline-delimited placeholder `SPEC.md` §7 originally sketched), wired
-  to the same storage layer as the GUI app.
-- `extension/` — sends real focus events (tab, title, dwell time) to the
-  native host over `chrome.runtime.connectNative`.
+- `engine/` (Python) — real SQLite schema (§4.1), a tested 30-day rollup
+  job (§4.2), target-identity hashing, and a local socket server that
+  both Rust processes connect to as independent clients.
+- `app/src-tauri` — the GUI process spawns the engine itself on launch;
+  `native_host.rs` is now a thin relay between Chrome's real native
+  messaging wire protocol (length-prefixed frames, not the
+  newline-delimited placeholder `SPEC.md` §7 originally sketched) and the
+  engine's socket. Neither Rust process touches SQLite directly anymore.
+- `extension/` — sends real focus/close events (tab, title, dwell time)
+  to `native_host.rs` over `chrome.runtime.connectNative`, unchanged by
+  the language migration.
 
-Verified end-to-end with a simulated Chrome message → a real row landing
-in SQLite. See [`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) for
-the one manual step needed to register the bridge locally (this becomes
-automatic once there's a real installer).
+Verified end-to-end against a real Chrome browser — real tab titles,
+domains, and dwell times landing in SQLite through the full path
+(extension → relay → engine socket → SQLite), and the GUI app confirmed
+spawning and connecting to the engine as its own independent client. See
+[`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) for the one manual
+step still needed to register the bridge locally (this becomes automatic
+once there's a real installer).
 
 Still ahead, in order per §14: the app-side sensor (app focus/idle, no
-extension dependency), then the actual engine (graph, decay, tiers,
-clustering — built against real logged data, not fixtures), then actions,
-then UI. UI is deliberately last.
+extension dependency), then the actual engine logic (graph, decay, tiers,
+clustering — none of which exists yet in either language, in `engine/tidepool_engine/`),
+then actions, then UI. UI is deliberately last.
 
 ## Privacy 🔒
 
@@ -88,6 +98,9 @@ file per profile, sitting on your machine and nowhere else.
 
 - [`docs/SPEC.md`](docs/SPEC.md) — the full build spec: schema, tiering,
   panel behavior, notification rules, build order.
+- [`docs/MIGRATION-python-engine.md`](docs/MIGRATION-python-engine.md) —
+  the change order moving the engine from Rust to Python, and the
+  two-bridge process architecture that came out of it.
 - [`docs/tidepool-cofounder-brief.pdf`](docs/tidepool-cofounder-brief.pdf) —
   the original positioning + reasoning doc.
 - [`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) — how to register
@@ -100,14 +113,17 @@ file per profile, sitting on your machine and nowhere else.
 ## Development 🛠️
 
 ```bash
-# app (Tauri shell)
+# app (Tauri shell) — this also spawns the engine itself on launch
 cd app
 npm install
 npm run tauri dev
 
-# engine (Rust crate)
+# engine (Python) — only needed standalone for testing; the app spawns it automatically
 cd engine
-cargo build
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+python -m pytest -v
+python -m tidepool_engine.main
 
 # extension
 # chrome://extensions → Developer mode → Load unpacked → select extension/

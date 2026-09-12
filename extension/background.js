@@ -10,13 +10,46 @@
 
 const HOST_NAME = "com.tidepool.bridge";
 
+// Below this, a focus period is almost certainly pass-through noise (tab
+// cycling, a new tab opened and immediately navigated away from) rather
+// than real attention. Without this floor, every blip gets logged as a
+// full "visit" and inflates SPEC.md §5.3 reinforcement scoring for
+// whatever happened to be glanced at. Untuned -- a starting point, not a
+// measured threshold.
+const MIN_FOCUS_DURATION_MS = 750;
+
+// Only track real webpages. chrome://, chrome-extension://, about:, and
+// devtools:// pages are browser UI, not user content -- tracking them
+// pollutes the co-occurrence graph and would show "New Tab" as a
+// standing entry in Now/You.
+const TRACKABLE_URL_PATTERN = /^https?:\/\//i;
+
 let port = null;
 let currentTabId = null;
 let focusStartedAt = null;
 
+// tabId -> target_id, learned from acks. Lets a close event (SPEC.md §7)
+// reference a target by id, matching the spec's own close example,
+// instead of re-resolving/re-hashing the tab's info a second time.
+const tabTargetIds = new Map();
+
+// FIFO of tabIds whose focus event is awaiting an ack. Safe without an
+// explicit correlation id because native_host.rs processes exactly one
+// message at a time in a strict read-handle-write loop, and a native
+// messaging port preserves message order -- so acks arrive in the same
+// order their events were sent.
+const pendingAckTabIds = [];
+
 function connect() {
   port = chrome.runtime.connectNative(HOST_NAME);
   port.onMessage.addListener((message) => {
+    if (message && message.type === "ack" && message.target_id) {
+      const tabId = pendingAckTabIds.shift();
+      if (tabId !== undefined) {
+        tabTargetIds.set(tabId, message.target_id);
+      }
+      return;
+    }
     console.log("tidepool: native host says", message);
   });
   port.onDisconnect.addListener(() => {
@@ -47,11 +80,22 @@ function flushCurrentFocus() {
 
   const durationMs = Date.now() - focusStartedAt;
   const tabId = currentTabId;
+  // Captured locally -- startTrackingFocus() runs synchronously right
+  // after this function returns (see the onActivated listener below),
+  // so by the time chrome.tabs.get's callback fires, the module-level
+  // focusStartedAt has already been overwritten with the *next* tab's
+  // start time. Reading it there instead of this local would silently
+  // log the wrong timestamp for the period being reported.
+  const startedAt = focusStartedAt;
   currentTabId = null;
   focusStartedAt = null;
 
+  if (durationMs < MIN_FOCUS_DURATION_MS) return;
+
   chrome.tabs.get(tabId, (tab) => {
     if (chrome.runtime.lastError || !tab || !tab.url) return;
+    if (!TRACKABLE_URL_PATTERN.test(tab.url)) return;
+    pendingAckTabIds.push(tabId);
     send({
       type: "event",
       kind: "focus",
@@ -61,7 +105,7 @@ function flushCurrentFocus() {
         title: tab.title || tab.url,
         pinned: !!tab.pinned,
       },
-      ts: focusStartedAt,
+      ts: startedAt,
       duration_ms: durationMs,
     });
   });
@@ -94,7 +138,47 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
   });
 });
 
+// SPEC.md §7's close example references a target purely by target_id,
+// which we only have once a focus event on that tab has cleared
+// MIN_FOCUS_DURATION_MS and come back acked (see tabTargetIds above). A
+// tab closed before that point was never reported in the first place, so
+// there's nothing to close out -- skip it rather than sending a close
+// for a target_id we don't have.
+//
+// Deliberately not attempting to flush a final partial focus period
+// here: chrome.tabs.get on a tab mid-removal is unreliable (the tab may
+// already be gone by the time the callback runs), so the last fraction
+// of a second of dwell time on a closed tab is simply not logged, rather
+// than guessed at.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (currentTabId === tabId) {
+    currentTabId = null;
+    focusStartedAt = null;
+  }
+
+  const targetId = tabTargetIds.get(tabId);
+  tabTargetIds.delete(tabId);
+  if (!targetId) return;
+
+  send({
+    type: "event",
+    kind: "close",
+    target_id: targetId,
+    ts: Date.now(),
+  });
+});
+
+// "Reopen" (one of the events.kind values in SPEC.md §4.1, used by the
+// §8.2 bookmark-offer trigger) is intentionally not sent as a raw event
+// here. Reliably detecting "this tab is specifically a *reopen*" -- as
+// opposed to just visiting a URL that happens to match one seen before
+// -- isn't a single browser signal in the moment; it's a pattern over
+// repeated focus events on the same target (high count, irregular
+// spacing, per §8.2). That's engine scoring logic that reads the
+// existing focus-event history, not something this sensor should try to
+// assert live.
+
 // Note: MV3 service workers can be unloaded after ~30s idle, which drops
-// in-memory focusStartedAt state. Acceptable for the step-1 skeleton --
-// revisit with chrome.storage.session if focus tracking needs to survive
-// worker restarts before this ships for real.
+// in-memory focusStartedAt/tabTargetIds/pendingAckTabIds state.
+// Acceptable for this stage -- revisit with chrome.storage.session if
+// this needs to survive worker restarts before it ships for real.

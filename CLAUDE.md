@@ -8,8 +8,7 @@ Tidepool is a desktop app (macOS + Windows) that watches how a person
 works — browser tabs and running applications — and organizes their
 machine around behavior rather than page content. It's a native
 application, not a browser extension: the extension is a thin
-sensor/actuator with no UI of its own, analogous to a printer driver. All
-storage, scoring, and decision-making live in the native app.
+sensor/actuator with no UI of its own, analogous to a printer driver.
 
 **Read `docs/SPEC.md` in full before making any product or architecture
 decision.** It is the authoritative build spec — schema, tiering rules,
@@ -19,6 +18,17 @@ Don't casually override something the spec settled; ask first if a task
 seems to require it. Items marked **OPEN** in the spec are genuinely
 undecided and fair game.
 
+**Read `docs/MIGRATION-python-engine.md` before touching `engine/` or
+`app/src-tauri/src/bin/native_host.rs`.** It's a change order against
+`SPEC.md`: the engine moved from an in-process Rust crate to a standalone
+Python process, reached over a local socket. This migration is **done and
+verified live** (real browser data flowing through it, see Current status
+below) — the sections below describe the current, post-migration
+architecture, not the original Rust design `SPEC.md` §2/§7 was written
+around. Where the two disagree on implementation details (language,
+process boundaries, transport), the migration doc wins; `SPEC.md`'s
+product/schema/behavior decisions are untouched by it.
+
 `docs/tidepool-cofounder-brief.pdf` is the earlier, narrative-form
 positioning document `SPEC.md` was derived from — useful for the "why"
 behind a decision, but `SPEC.md` wins on anything the two disagree on.
@@ -27,52 +37,75 @@ behind a decision, but `SPEC.md` wins on anything the two disagree on.
 
 ```
 tidepool/
-  engine/          # Rust library — SQLite schema, storage, scoring/clustering logic
+  engine/          # Python — SQLite schema/storage, rollup job, the bridge-2 socket server
   extension/       # Manifest V3 browser extension (Chromium-family), plain JS
-  app/src-tauri/   # Tauri v2 shell — owns the GUI, the native messaging bridge binary, OS integrations
+  app/src-tauri/   # Tauri v2 shell — GUI process + native_host.rs (bridge-1 relay binary)
   app/src/         # Tauri frontend (currently the default Tauri template — no real UI yet)
-  docs/            # SPEC.md, the cofounder brief, and setup/bridge docs
+  docs/            # SPEC.md, the Python migration doc, the cofounder brief, setup/bridge docs
 ```
 
-Three independently ownable pieces, matching a 3-person split if the team
-grows. Keep the extension thin — all real logic lives in `engine/`,
-called from `app/`. This is what lets a second browser or a second OS
-surface later mean "write a new sensor," not "build a second product."
+Three processes at runtime, not three linked libraries:
 
-`engine` is a path dependency of `app/src-tauri` (see
-`app/src-tauri/Cargo.toml`), not a separate service — both the GUI app
-and the native messaging host binary link it directly and share the same
-storage code.
+```
+extension (TS) ──bridge 1, length-prefixed stdio──▶ native_host.rs (Rust)
+                                                              │
+                                                     bridge 2, Unix socket
+                                                              │
+                                                              ▼
+Tauri GUI app (Rust) ──bridge 2, same socket──▶        engine (Python)
+                                                              │
+                                                              ▼
+                                                    SQLite (sole owner)
+```
+
+`native_host.rs` and the Tauri GUI app are independent OS processes with
+no parent-child relationship to each other or to the engine — that's
+exactly why bridge 2 is a socket rather than stdio (stdio only connects a
+process to its direct parent). See `docs/MIGRATION-python-engine.md` §2.3
+for the full reasoning.
+
+**The Python engine is the sole owner of the SQLite file.** Neither Rust
+process opens it directly, ever — not even for things the GUI app would
+observe itself (app focus/idle, dock state, once that's built). Everything
+becomes a bridge-2 message instead.
 
 ## Commands
 
 ```bash
-# engine (Rust library + debug CLI)
+# engine (Python — schema, rollup, bridge-2 socket server)
 cd engine
-cargo build
-cargo test                 # storage/rollup/hash unit tests live here
-cargo run -- init          # opens/migrates the local SQLite db, prints its path
-cargo run -- rollup        # runs the 30-day rollup job by hand, prints stats
+python3 -m venv .venv && source .venv/bin/activate    # first time only
+pip install -e ".[dev]"                                # first time only; zero runtime deps, pytest+pytest-asyncio for tests
+python -m pytest -v                                    # all tests
+python -m pytest -v tests/test_db.py::test_rollup_is_idempotent_on_repeated_calls   # a single test
+python -m tidepool_engine.main                         # run it standalone (prints its socket path, profile, db path)
 
-# app (Tauri shell — GUI + native messaging host binary)
+# app (Tauri shell — GUI spawns the engine itself; native_host.rs relays bridge 1 -> bridge 2)
 cd app
 npm install
-npm run tauri dev          # launches the GUI app
+npm run tauri dev          # launches the GUI app, which spawns `python3 -m tidepool_engine.main` itself
 
 cd app/src-tauri
-cargo build                                    # builds both the app lib and the native host bin
-cargo build --bin tidepool-native-host         # just the bridge binary
+cargo build                                    # builds both the app lib and native_host.rs
+cargo build --bin tidepool-native-host         # just the bridge-1 relay binary
 cargo test
 
 # extension (no build step — load unpacked)
 # chrome://extensions → Developer mode → Load unpacked → select extension/
 ```
 
-To run a single Rust test: `cargo test <test_name>` from within `engine/`
-or `app/src-tauri/` (e.g. `cargo test rollup_is_idempotent_on_repeated_calls`).
+`app/src-tauri`'s GUI process spawns the engine as `python3 -m
+tidepool_engine.main` with `cwd` set to `../../engine` (see
+`spawn_engine()` in `app/src-tauri/src/lib.rs`) — this is a **dev-mode
+assumption**, not a shipping mechanism. It requires `python3` on `PATH`
+and assumes the working directory Cargo sets by default when run via
+`cargo run`/`tauri dev` from `app/src-tauri`. Freezing the engine into a
+bundled sidecar binary (PyInstaller/Nuitka) is explicitly marked **OPEN**
+in the migration doc §2.2 — not solved here.
 
-There is no lint/format command configured yet in any of the three
-pieces — none has been set up (no `rustfmt.toml`, no eslint config).
+There is no lint/format command configured yet in any of the pieces (no
+`rustfmt.toml`, no eslint config, no `ruff`/`black` config for the
+Python).
 
 ## Local data
 
@@ -83,86 +116,155 @@ One SQLite file per profile, at:
 There's no accounts/login system (and none is planned for v1 — see
 `SPEC.md` §11–12). "Profile" is pure local namespacing: a UUID cached in
 a `default_profile_id` marker file next to the database directory, read
-by `engine::storage::default_profile_id()`. The GUI app and the native
-messaging host binary are **separate OS processes** that must agree on
-which profile they're writing into — they do, because both call the same
-`default_profile_id()` function, which is why that function lives in
-`engine`, not duplicated in each binary.
+by `tidepool_engine.db.default_profile_id()`. Only the engine process
+ever needs this now — the two Rust processes don't open the database at
+all, so they don't need to agree on a profile id the way they used to
+pre-migration.
 
-Schema, rollup job, and target-identity hashing are in
-`engine/src/storage.rs` and `engine/src/hash.rs`. The schema matches
-`SPEC.md` §4.1, with one addition not in the spec verbatim:
-`event_daily_rollups`, the aggregate table the spec's §4.2 rollup
-requirement describes in prose ("daily aggregates per target_id") without
-pinning down an exact shape — that decision was made here, not in the
-spec.
+Schema, rollup job, and target-identity hashing live in `engine/tidepool_engine/db.py`,
+`rollup.py`, and `hashing.py` — a direct, deliberately close port of the
+original Rust `storage.rs`/`hash.rs` (same function names/shapes where
+possible, so the two can be compared if anyone needs to check the port
+was faithful; the original Rust files no longer exist in the repo). The
+schema matches `SPEC.md` §4.1, with one addition not in the spec
+verbatim: `event_daily_rollups`, the aggregate table the spec's §4.2
+rollup requirement describes in prose ("daily aggregates per target_id")
+without pinning down an exact shape.
 
 Raw `events` rows are retained for 30 days; anything older gets collapsed
 into `event_daily_rollups` and deleted. This job must stay idempotent
-(safe to run repeatedly without double-counting) — see the tests in
-`engine/src/storage.rs` for the behavior it's held to. It runs once at
-app startup and then hourly in a background thread (`spawn_rollup_loop`
-in `app/src-tauri/src/lib.rs`).
+(safe to run repeatedly without double-counting) — see
+`engine/tests/test_db.py` for the behavior it's held to. It runs once at
+engine startup and then hourly, inside the engine process itself
+(`_rollup_loop` in `engine/tidepool_engine/main.py`) — not triggered by
+either Rust process anymore.
 
-## The native messaging bridge
+## The two bridges
 
-`app/src-tauri/src/bin/native_host.rs` is a **separate binary** from the
-GUI app (see the `[[bin]]` section in `app/src-tauri/Cargo.toml`). Chrome
-spawns it as a subprocess when the extension calls
-`chrome.runtime.connectNative(...)` and talks to it over stdin/stdout.
+**Bridge 1** (`extension/background.js` ↔ `native_host.rs`, `SPEC.md`
+§7): unchanged by the Python migration, still Chrome's real native
+messaging protocol — each message is a 4-byte length header (native byte
+order) followed by UTF-8 JSON, **not** the newline-delimited framing
+`SPEC.md` §7 originally sketched as a placeholder. `chrome.runtime.connectNative`
+handles this framing on the extension side automatically; only
+`native_host.rs` has to implement it by hand.
 
-**Important deviation from `SPEC.md` §7's literal text:** the spec
-sketches "newline-delimited JSON over stdio" as a starting proposal and
-explicitly marks the exact framing as open pending real Chrome API
-constraints. Chrome's actual native messaging protocol requires each
-message prefixed with a 4-byte length header in native byte order, not
-newline delimiting — `native_host.rs` implements that real protocol. The
-principle §7 does hold firm: the extension only ever reports events and
-executes plans, it never makes grouping/scoring decisions itself. That
-part of the message contract is unchanged.
+**Bridge 2** (`native_host.rs` ↔ engine, and separately GUI app ↔
+engine; `docs/MIGRATION-python-engine.md` §2.3/§3): a local Unix domain
+socket at `<data_dir>/Tidepool/engine.sock` (Windows named-pipe transport
+is **not implemented** — explicitly marked OPEN in the migration doc; the
+engine and `native_host.rs` both raise/return a clear "not implemented"
+rather than silently failing if run on Windows today). Framing here is
+genuinely newline-delimited JSON, one object per line — safe to keep
+simple because this is a transport both ends fully control, unlike bridge
+1's Chrome-imposed format.
 
-On the extension side (`extension/background.js`), none of this framing
-is visible — `chrome.runtime.connectNative` handles it, so the extension
-just posts plain JS objects.
+**What `native_host.rs` actually does now**: almost pure translation.
+Unwrap Chrome's length-prefixed frame → parse just enough to confirm it's
+valid JSON → forward that JSON (mostly as-is, since bridge 1 and bridge 2
+message shapes are deliberately near-identical) over the bridge-2 socket
+→ read the engine's line-delimited JSON response → re-frame it as
+length-prefixed for Chrome. It holds no storage logic and no
+`serde_json` enum tied to specific message shapes anymore — that all
+moved into the engine's `handle_message`/`handle_event` in
+`engine/tidepool_engine/bridge.py`.
 
-Registering the bridge with Chrome locally is a manual, per-machine step
-right now (needs your extension's assigned ID and your binary's absolute
-path) — see `docs/NATIVE_MESSAGING.md` for the exact steps and how to
-verify it's working by querying the SQLite file directly. `SPEC.md` calls
-for the real installer to do this automatically; that installer doesn't
-exist yet (`app/src-tauri/native-messaging/com.tidepool.bridge.json` is
-the checked-in template for it).
+**Engine-not-running is a real, expected state, not a bug**: if the
+Tidepool app isn't running, the engine isn't running, and the socket
+doesn't exist. `native_host.rs` detects this (a failed/lost connection)
+and responds to the extension with `{"type": "error", "message":
+"tidepool engine not running"}` rather than crashing or hanging Chrome.
+This didn't exist as a failure mode before the migration, because the
+app and the engine used to be one binary.
+
+Registering the bridge with Chrome locally is still a manual, per-machine
+step (needs your `native_host.rs` binary's absolute path) — see
+`docs/NATIVE_MESSAGING.md`. This part is unaffected by the Python
+migration; only what happens after Chrome successfully connects changed.
+
+**The extension ID is fixed, not per-machine.** `extension/manifest.json`
+carries a `key` field (the public half of `extension/extension-key.pem`),
+pinning the extension to one deterministic ID
+(`ghdpohjnhfdbpodiniohfnnfjmlemldg`) regardless of which machine or
+filesystem path it's loaded from. Without this, Chrome derives an
+extension's ID from the absolute unpacked-load path, meaning every person
+testing this would get a different ID. `extension-key.pem` (the private
+half) is checked into the repo alongside it — it isn't used for anything
+security-sensitive (no signing, no auto-update flow), only ID stability,
+so keeping it in git is what lets every cofounder's unpacked load resolve
+to the same ID with zero extra steps. Revisit if the extension is ever
+distributed via a signed `.crx` or the Chrome Web Store, where key
+handling has real security weight.
 
 ## Build order
 
 `SPEC.md` §14 gives a deliberate dependency ordering, not a schedule —
 some early pieces (behavioral logging) lose value permanently for every
 day they're not running, so they're built first regardless of total
-project timeline:
+project timeline. The Python migration changed *how* step 1 is
+implemented, not this ordering:
 
-1. **Schema + rollup job + native messaging bridge skeleton** — done (see
-   Status below).
-2. **App-side sensor** (application focus/idle observation) — not started.
-   No dependency on the extension; can be built independently.
+1. **Schema + rollup job + native messaging bridge** — done, and now
+   confirmed working end-to-end on the post-migration Python
+   architecture (see Current status below).
+2. **App-side sensor** (application focus/idle observation) — not
+   started. Per the migration's ownership rule, this will report events
+   to the engine over bridge 2 rather than writing to SQLite itself, the
+   same pattern the extension already follows via `native_host.rs`.
 3. **Engine proper**: co-occurrence graph, decay scoring, clustering, the
-   Tier 0–3 pipeline, group maintenance — not started. Must be built and
-   tested against real data logged by steps 1–2, not synthetic fixtures.
+   Tier 0–3 pipeline, group maintenance — not started, and now Python
+   work (`engine/tidepool_engine/graph.py`, `scoring.py`, `tiers.py`,
+   `maintenance.py`, `ordering.py`, `rules.py`, `observations.py` per the
+   migration doc §5 — none of these files exist yet). Must be built and
+   tested against real data already logged by steps 1–2, not synthetic
+   fixtures.
 4. **Actions**: grouping execution, consented closing, dock reordering,
    allowlisted graceful quit, session capture/restore — not started.
 5. **UI**: three panels, layouts, onboarding, observation queue, the
    learned-about-you ledger — not started, deliberately last. `app/src/`
    is still the unmodified default Tauri template.
-6. **Install flow**: code signing, notarization, permission sequencing —
-   not started.
+6. **Install flow**: code signing, notarization, permission sequencing,
+   *and now also* freezing the Python engine into a bundled sidecar
+   (migration doc §2.2, marked OPEN) — not started.
 
 Don't jump ahead to UI or engine scoring work without checking whether
 the data it would depend on is actually being logged yet.
 
 ## Current status
 
-Step 1 of the build order above is implemented: real schema, a tested
-rollup job, and a working native messaging bridge (verified end-to-end
-with a simulated Chrome message producing a real row in SQLite). Steps
-2–6 have not been started. `app/src/` (the actual UI) is still Tauri's
-default template — do not assume any panel, onboarding flow, or visual
-design from `SPEC.md` §6 exists in code yet.
+Step 1 is implemented and verified live on the **current, post-migration
+architecture**: real schema, a tested rollup job, and both bridges
+working end-to-end — confirmed against a real Chrome browser, with real
+tab titles/domains/dwell-times landing in SQLite via extension →
+`native_host.rs` → engine socket → SQLite, and separately confirmed that
+the Tauri GUI app itself successfully spawns and connects to the engine
+as an independent peer client.
+
+The Rust-to-Python migration described in `docs/MIGRATION-python-engine.md`
+is **complete for its own porting checklist (§4, steps 1–6)**: schema,
+rollup, and target/event capture ported faithfully (7 tests, ported
+1:1 from the original Rust test names/assertions, all passing); the
+bridge-2 socket server built and tested with genuinely concurrent client
+connections (not just one); `native_host.rs` reworked into a thin relay
+with no direct storage access; the GUI app reworked to spawn/supervise
+the engine instead of touching SQLite or running its own rollup loop. The
+old Rust `engine/` crate (`Cargo.toml`, `src/*.rs`) has been deleted from
+the repo — this is not a parallel implementation, the Python version is
+the only one.
+
+**Step 4 of the migration checklist (§4.7 in the doc numbering — "implement
+the engine logic fresh in Python") is explicitly NOT done.** No
+co-occurrence graph, decay scoring, tiers, clustering, group maintenance,
+or session detection exists in any language. That's step 3 of the overall
+build order above, unstarted, same as it was before the migration — the
+migration ported what existed, it didn't invent what was never built.
+
+Windows: the bridge-2 named-pipe transport is not implemented (`native_host.rs`
+and the engine both fail fast with a clear message if this is hit on
+Windows). Windows bridge-1 behavior (native messaging registration,
+`docs/COFOUNDER_SETUP_WINDOWS.md`) is unaffected and should still work;
+only bridge 2 has a real platform gap right now.
+
+`app/src/` (the actual UI) is still Tauri's default template — do not
+assume any panel, onboarding flow, or visual design from `SPEC.md` §6
+exists in code yet.

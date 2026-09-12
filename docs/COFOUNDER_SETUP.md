@@ -59,7 +59,7 @@ already installed, and install anything missing:
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 ```
 
-### Rust (for the engine and the Tauri app's backend)
+### Rust (for the Tauri app's backend and the extension-facing relay binary)
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
@@ -69,6 +69,13 @@ Restart your terminal after this, or ask Claude to run `source "$HOME/.cargo/env
 ```bash
 brew install node
 ```
+
+### Python 3.10+ (for the engine — schema, storage, scoring)
+```bash
+brew install python3
+```
+The engine has zero runtime dependencies beyond Python's standard library
+— no separate package manager setup needed just to run it.
 
 ### Xcode Command Line Tools (macOS build tools, needed by Tauri)
 ```bash
@@ -80,6 +87,7 @@ Ask Claude to verify everything installed correctly:
 cargo --version
 node -v
 npm -v
+python3 --version
 ```
 
 If any of these commands say "command not found," tell Claude and it will help
@@ -104,20 +112,29 @@ needs to be run inside the `app` folder — not the repo root.
 
 ## Step 5: Verify everything builds
 
-Ask Claude to confirm the Rust pieces compile correctly:
+The engine (Python) and the app (Rust) are checked separately.
 
+Ask Claude to set up and test the engine:
 ```bash
 cd ~/Desktop/tidepool/engine
-cargo build
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+python -m pytest -v
 ```
+This should end with all tests passing (7, as of this writing). The `.venv`
+step only needs to happen once — `source .venv/bin/activate` is what you
+run each new terminal session before working in `engine/`.
 
+Ask Claude to confirm the Rust app compiles:
 ```bash
 cd ~/Desktop/tidepool/app/src-tauri
 cargo build
 ```
+This should finish with `Finished` and no errors.
 
-Both should finish with `Finished` and no errors. If something fails, paste the
-error back to Claude — this almost always means a missing tool from Step 3.
+If something fails, paste the error back to Claude — this almost always
+means a missing tool from Step 3.
 
 ---
 
@@ -136,10 +153,11 @@ with Chrome. It also explains how to verify it worked (switching tabs and
 checking that real rows show up in the local SQLite database).
 
 This is a manual, per-machine step for everyone on the team right now —
-each person's extension gets a different ID and each machine has a
-different file path, so this can't be done once and shared. `SPEC.md`
-calls for a real installer to automate this eventually; it doesn't exist
-yet.
+each machine has a different absolute file path for the built binary, so
+this can't be done once and shared. (The extension's ID itself is fixed
+and the same for everyone, so you won't need to look that part up.)
+`SPEC.md` calls for a real installer to automate this eventually; it
+doesn't exist yet.
 
 ---
 
@@ -161,9 +179,10 @@ right-click the Claude Code tab and look for "Move into New Window," or use
 At this point you should have:
 
 - [ ] The repo cloned to `~/Desktop/tidepool`
-- [ ] Rust, Node, and Xcode tools installed
+- [ ] Rust, Node, Python 3, and Xcode tools installed
 - [ ] `npm install` completed in `app/`
-- [ ] Both `cargo build` commands succeeding
+- [ ] Engine tests passing (`engine/`, inside its `.venv`)
+- [ ] `cargo build` succeeding in `app/src-tauri`
 - [ ] The native messaging bridge connected (Step 6) — optional, only if
       you want to see live browser data
 - [ ] VS Code open on the project with Claude Code running

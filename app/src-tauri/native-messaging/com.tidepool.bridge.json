@@ -4,6 +4,6 @@
   "path": "<ABSOLUTE_PATH_TO_BINARY>",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://<EXTENSION_ID>/"
+    "chrome-extension://ghdpohjnhfdbpodiniohfnnfjmlemldg/"
   ]
 }

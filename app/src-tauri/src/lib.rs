@@ -1,4 +1,5 @@
-use tidepool_engine::storage;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -6,35 +7,52 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-/// Runs the SPEC.md §4.2 rollup job once at startup, then on a repeating
-/// interval. Rollup is idempotent (see engine::storage tests) so an
-/// hourly cadence is just "don't let raw events pile up for days," not a
-/// precision requirement.
-fn spawn_rollup_loop(profile_id: String) {
-    std::thread::spawn(move || loop {
-        match storage::open(&profile_id) {
-            Ok(mut conn) => match storage::run_rollup(&mut conn, &profile_id, storage::now_ms()) {
-                Ok(stats) => {
-                    if stats.events_deleted > 0 {
-                        println!(
-                            "tidepool: rollup collapsed {} old events into {} day-buckets",
-                            stats.events_deleted, stats.day_buckets_touched
-                        );
-                    }
-                }
-                Err(e) => eprintln!("tidepool: rollup failed: {e}"),
-            },
-            Err(e) => eprintln!("tidepool: could not open db for rollup: {e}"),
+/// Per MIGRATION-python-engine.md §2.1, the Tauri GUI app owns spawning
+/// and supervising the engine process -- it no longer touches SQLite or
+/// the rollup job directly itself (both moved into the Python engine,
+/// which is the sole owner of storage now).
+///
+/// Dev-mode only: this assumes `engine/` sits at `../../engine` relative
+/// to this crate (true when run via `cargo run`/`tauri dev` from
+/// `app/src-tauri`, which is where cargo sets the working directory by
+/// default) and that a `python3` capable of running the engine's
+/// stdlib-only code is on PATH. Freezing the engine into a bundled
+/// sidecar binary (§2.2) is explicitly an OPEN packaging step, not
+/// resolved here -- this is the simplest thing that actually runs it
+/// today, not the final shipping mechanism.
+fn spawn_engine() {
+    let engine_dir: PathBuf = PathBuf::from("../../engine");
+
+    std::thread::spawn(move || {
+        let mut child = match Command::new("python3")
+            .arg("-m")
+            .arg("tidepool_engine.main")
+            .current_dir(&engine_dir)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!(
+                    "tidepool: failed to spawn the engine process (python3 -m tidepool_engine.main in {}): {e}. \
+                     The app will still open, but nothing will be observed or persisted until the engine is running.",
+                    engine_dir.display()
+                );
+                return;
+            }
+        };
+
+        match child.wait() {
+            Ok(status) => eprintln!("tidepool: engine process exited with {status}"),
+            Err(e) => eprintln!("tidepool: failed to wait on engine process: {e}"),
         }
-        std::thread::sleep(std::time::Duration::from_secs(60 * 60));
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let profile_id = storage::default_profile_id().expect("failed to resolve default profile id");
-    storage::open(&profile_id).expect("failed to open/migrate db on startup");
-    spawn_rollup_loop(profile_id);
+    spawn_engine();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())

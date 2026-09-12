@@ -1,0 +1,300 @@
+"""SQLite schema and access layer. One file per profile, per SPEC.md §4.
+
+Port of the original Rust engine/src/storage.rs, preserved deliberately
+close to the original structure and naming so the two can be compared
+line-for-line if anyone needs to check the port was faithful.
+
+``event_daily_rollups`` is not in SPEC.md §4.1 verbatim -- the spec (§4.2)
+describes rolling old events into "daily aggregates per target_id
+(focus seconds, visit count)" without pinning down the exact shape. This
+is that shape, unchanged from the original Rust decision.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+DAY_MS = 24 * 60 * 60 * 1000
+RETENTION_DAYS = 30
+
+VALID_TARGET_KINDS = ("tab", "app", "file")
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def data_dir() -> Path:
+    """Platform data directory per SPEC.md §4:
+    macOS: ~/Library/Application Support/Tidepool/
+    Windows: %APPDATA%\\Tidepool\\
+    """
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA")
+        if not base:
+            raise RuntimeError("APPDATA is not set")
+        return Path(base) / "Tidepool"
+    # macOS (and a reasonable fallback for other POSIX systems in dev)
+    return Path.home() / "Library" / "Application Support" / "Tidepool"
+
+
+def db_path(profile_id: str) -> Path:
+    return data_dir() / f"{profile_id}.sqlite3"
+
+
+def default_profile_id() -> str:
+    """The default profile is a UUID cached on disk the first time
+    anything runs, so every process that talks to the engine agrees on
+    which profile they mean, with no account/login system involved.
+    """
+    d = data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    marker = d / "default_profile_id"
+    if marker.exists():
+        existing = marker.read_text().strip()
+        if existing:
+            return existing
+    new_id = str(uuid.uuid4())
+    marker.write_text(new_id)
+    return new_id
+
+
+def open_db(profile_id: str) -> sqlite3.Connection:
+    """Open (creating if needed) the SQLite file for a profile and run
+    migrations. Safe to call every time a process starts -- all
+    statements are idempotent.
+    """
+    path = db_path(profile_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return open_at(path, profile_id)
+
+
+def open_at(path: Path, profile_id: str) -> sqlite3.Connection:
+    """Same as open_db, but at an explicit path -- used by tests
+    (in-memory) so they don't touch the real platform data directory.
+    """
+    conn = sqlite3.connect(str(path))
+    # Explicit transaction control throughout this module (BEGIN/commit/
+    # rollback issued directly) rather than relying on Python sqlite3's
+    # implicit-transaction default -- avoids "cannot start a transaction
+    # within a transaction" if a caller (e.g. rollup.py) opens its own.
+    conn.isolation_level = None
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    migrate(conn, profile_id)
+    return conn
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS targets (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    kind TEXT NOT NULL,
+    url_hash TEXT,
+    domain TEXT,
+    app_bundle_id TEXT,
+    file_path_hash TEXT,
+    owning_app_bundle_id TEXT,
+    title TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    manually_grouped INTEGER NOT NULL DEFAULT 0,
+    bookmarked INTEGER NOT NULL DEFAULT 0,
+    group_id TEXT,
+    window_bounds TEXT,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_targets_profile ON targets(profile_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_targets_url ON targets(profile_id, url_hash) WHERE kind = 'tab';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_targets_app ON targets(profile_id, app_bundle_id) WHERE kind = 'app';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_targets_file ON targets(profile_id, file_path_hash) WHERE kind = 'file';
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    target_id TEXT NOT NULL REFERENCES targets(id),
+    kind TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_events_profile_ts ON events(profile_id, ts);
+
+CREATE TABLE IF NOT EXISTS edges (
+    profile_id TEXT NOT NULL,
+    a_id TEXT NOT NULL,
+    b_id TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 0,
+    last_reinforced INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, a_id, b_id)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    label TEXT,
+    window_id TEXT
+);
+CREATE TABLE IF NOT EXISTS session_members (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    target_id TEXT NOT NULL REFERENCES targets(id),
+    focus_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    kind TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS observations (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER,
+    resolution TEXT,
+    channel TEXT NOT NULL DEFAULT 'queue',
+    pushed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS notification_settings (
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    kind TEXT NOT NULL,
+    push_enabled INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, kind)
+);
+CREATE TABLE IF NOT EXISTS notification_rate_limit (
+    profile_id TEXT PRIMARY KEY REFERENCES profiles(id),
+    max_per_day INTEGER NOT NULL DEFAULT 2
+);
+
+-- Not in SPEC.md §4.1 verbatim -- see module doc comment above.
+CREATE TABLE IF NOT EXISTS event_daily_rollups (
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    target_id TEXT NOT NULL REFERENCES targets(id),
+    day INTEGER NOT NULL,
+    focus_ms INTEGER NOT NULL DEFAULT 0,
+    visit_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, target_id, day)
+);
+"""
+
+
+def migrate(conn: sqlite3.Connection, profile_id: str) -> None:
+    conn.executescript(SCHEMA_SQL)
+    conn.execute(
+        "INSERT OR IGNORE INTO profiles (id, created_at) VALUES (?, ?)",
+        (profile_id, now_ms()),
+    )
+    conn.commit()
+
+
+@dataclass
+class TargetInput:
+    kind: str  # "tab" | "app" | "file"
+    title: str
+    url_hash: Optional[str] = None
+    domain: Optional[str] = None
+    app_bundle_id: Optional[str] = None
+    file_path_hash: Optional[str] = None
+    owning_app_bundle_id: Optional[str] = None
+    pinned: bool = False
+
+    def __post_init__(self) -> None:
+        if self.kind not in VALID_TARGET_KINDS:
+            raise ValueError(f"unknown target kind: {self.kind}")
+
+
+def upsert_target(conn: sqlite3.Connection, profile_id: str, target: TargetInput) -> str:
+    """Insert a target if it's new (by the natural key for its kind), or
+    touch last_seen/title if it already exists. Returns the target id.
+
+    This intentionally does not implement the Tier 0/eviction rules from
+    SPEC.md §5 -- that's engine scoring logic layered on top of this data,
+    not data capture.
+    """
+    natural_key_column = {"tab": "url_hash", "app": "app_bundle_id", "file": "file_path_hash"}[target.kind]
+    natural_key_value = {
+        "tab": target.url_hash,
+        "app": target.app_bundle_id,
+        "file": target.file_path_hash,
+    }[target.kind]
+
+    row = conn.execute(
+        f"SELECT id FROM targets WHERE profile_id = ? AND kind = ? AND {natural_key_column} = ?",
+        (profile_id, target.kind, natural_key_value),
+    ).fetchone()
+
+    now = now_ms()
+
+    if row is not None:
+        target_id = row[0]
+        conn.execute(
+            "UPDATE targets SET title = ?, last_seen = ?, pinned = ? WHERE id = ?",
+            (target.title, now, int(target.pinned), target_id),
+        )
+        conn.commit()
+        return target_id
+
+    target_id = str(uuid.uuid4())
+    conn.execute(
+        """
+        INSERT INTO targets (
+            id, profile_id, kind, url_hash, domain, app_bundle_id,
+            file_path_hash, owning_app_bundle_id, title, pinned,
+            first_seen, last_seen
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            target_id,
+            profile_id,
+            target.kind,
+            target.url_hash,
+            target.domain,
+            target.app_bundle_id,
+            target.file_path_hash,
+            target.owning_app_bundle_id,
+            target.title,
+            int(target.pinned),
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+    return target_id
+
+
+def insert_event(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    target_id: str,
+    kind: str,
+    ts: int,
+    duration_ms: Optional[int] = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO events (profile_id, target_id, kind, ts, duration_ms) VALUES (?, ?, ?, ?, ?)",
+        (profile_id, target_id, kind, ts, duration_ms),
+    )
+    conn.commit()

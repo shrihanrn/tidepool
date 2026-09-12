@@ -68,7 +68,7 @@ winget --version
 ```
 If that fails, install "App Installer" from the Microsoft Store, then retry.
 
-### Rust (for the engine and the Tauri app's backend)
+### Rust (for the Tauri app's backend and the extension-facing relay binary)
 ```powershell
 winget install Rustlang.Rustup
 ```
@@ -79,6 +79,13 @@ open a fresh terminal.
 ```powershell
 winget install OpenJS.NodeJS.LTS
 ```
+
+### Python 3.10+ (for the engine — schema, storage, scoring)
+```powershell
+winget install Python.Python.3.12
+```
+The engine has zero runtime dependencies beyond Python's standard library
+— no separate package manager setup needed just to run it.
 
 ### Microsoft C++ Build Tools (needed by Rust/Tauri to link on Windows)
 
@@ -103,6 +110,7 @@ Ask Claude to verify everything installed correctly:
 cargo --version
 node -v
 npm -v
+python --version
 ```
 
 If any of these commands aren't recognized, tell Claude and it will help
@@ -127,30 +135,51 @@ needs to be run inside the `app` folder — not the repo root.
 
 ## Step 5: Verify everything builds
 
-Ask Claude to confirm the Rust pieces compile correctly:
+The engine (Python) and the app (Rust) are checked separately.
 
+Ask Claude to set up and test the engine:
 ```powershell
 cd ~\Desktop\tidepool\engine
-cargo build
+python -m venv .venv
+.venv\Scripts\activate
+pip install -e ".[dev]"
+python -m pytest -v
 ```
+This should end with all tests passing (7, as of this writing). The `.venv`
+step only needs to happen once — `.venv\Scripts\activate` is what you run
+each new terminal session before working in `engine/`.
 
+Ask Claude to confirm the Rust app compiles:
 ```powershell
 cd ~\Desktop\tidepool\app\src-tauri
 cargo build
 ```
+This should finish with `Finished` and no errors.
 
-Both should finish with `Finished` and no errors. If something fails, paste the
-error back to Claude — this almost always means a missing tool from Step 3
-(most often the C++ Build Tools workload).
+If something fails, paste the error back to Claude — this almost always
+means a missing tool from Step 3 (most often the C++ Build Tools workload
+for the Rust side).
+
+**Known gap on Windows right now**: the engine's socket server (what the
+app and the browser extension both talk to) only has a Unix-socket
+implementation so far — the Windows named-pipe equivalent isn't built yet
+(tracked as an open item in `docs/MIGRATION-python-engine.md` §2.3). The
+engine's own tests above will still pass, since they don't depend on
+that. But running the full app on Windows and expecting live browser data
+to land in the database won't work yet — that part is currently
+verified on macOS only. Don't spend time debugging this as if it's a
+setup mistake; it's a known, unbuilt piece.
 
 ---
 
-## Step 6: Connect the browser extension to the app (optional for now)
+## Step 6: Connect the browser extension to the app (optional for now, and currently macOS-only)
 
 This step is only needed if you want to see real tab-switching data flow
 into the local database — it's not required to write code or build the
 other pieces. Skip it for now if you just want to get set up and come
-back to it later.
+back to it later. **As of now this doesn't work end-to-end on Windows**
+(see the known gap noted in Step 5) — the extension registration itself
+will work, but the engine won't be able to receive anything from it yet.
 
 Tell Claude: **"Walk me through docs/NATIVE_MESSAGING.md to connect the
 extension to the app on my machine."** That file covers both platforms —
@@ -160,10 +189,11 @@ registry key. It also explains how to verify it worked (switching tabs
 and checking that real rows show up in the local SQLite database).
 
 This is a manual, per-machine step for everyone on the team right now —
-each person's extension gets a different ID and each machine has a
-different file path, so this can't be done once and shared. `SPEC.md`
-calls for a real installer to automate this eventually; it doesn't exist
-yet.
+each machine has a different absolute file path for the built binary, so
+this can't be done once and shared. (The extension's ID itself is fixed
+and the same for everyone, so you won't need to look that part up.)
+`SPEC.md` calls for a real installer to automate this eventually; it
+doesn't exist yet.
 
 ---
 
@@ -185,12 +215,16 @@ right-click the Claude Code tab and look for "Move into New Window," or use
 At this point you should have:
 
 - [ ] The repo cloned to `~\Desktop\tidepool`
-- [ ] Rust, Node, the C++ Build Tools, and WebView2 installed
+- [ ] Rust, Node, Python, the C++ Build Tools, and WebView2 installed
 - [ ] `npm install` completed in `app\`
-- [ ] Both `cargo build` commands succeeding
-- [ ] The native messaging bridge connected (Step 6) — optional, only if
-      you want to see live browser data
+- [ ] Engine tests passing (`engine\`, inside its `.venv`)
+- [ ] `cargo build` succeeding in `app\src-tauri`
 - [ ] VS Code open on the project with Claude Code running
+
+Step 6 (connecting the browser extension) is not listed here as a
+prerequisite — per the known gap above, live browser data doesn't work
+end-to-end on Windows yet, so there's nothing to verify there until that
+lands.
 
 Once all of that is true, tell Claude: **"I'm set up — what should we build first?"**
 and it can pick up from the current project state — `CLAUDE.md` (loaded
