@@ -87,17 +87,23 @@ python -m tidepool_engine.main
 
 ## Verifying it worked
 
-Switch between a couple of tabs in Chrome, then check the local database
-directly:
+Switch between a couple of tabs in Chrome (each focused for at least
+~1 second — shorter than that gets filtered as noise), then check the
+local database. This works the same on macOS and Windows, since it reuses
+the engine's own `data_dir()` rather than a platform-specific shell
+command:
 
 ```bash
-# macOS
-sqlite3 ~/"Library/Application Support/Tidepool"/*.sqlite3 \
-  "SELECT kind, domain, title FROM targets ORDER BY last_seen DESC LIMIT 5;"
+cd engine
+source .venv/bin/activate   # .venv\Scripts\activate on Windows
+python scripts/check_db.py
 ```
 
-If rows show up with real tab titles/domains, the full pipeline —
-extension → native host → SQLite — is working end to end.
+If it prints real tab titles/domains, the full pipeline — extension →
+native host → engine → SQLite — is working end to end. If it says there's
+no data directory or no database file yet, the engine hasn't started
+successfully; if it says the database exists but has no targets, the
+engine is up but nothing's reached it yet.
 
 If nothing shows up, check `chrome://extensions` → the extension's
 "service worker" devtools console for `tidepool:` log lines, which will
