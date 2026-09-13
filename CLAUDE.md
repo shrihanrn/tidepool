@@ -103,11 +103,17 @@ work in flight (Saarang: constant calibration; Mukil: extension
 connectivity check, sleep/lock detection, calibration) — everything
 below is sequenced **after** that, not a replacement for it.
 
-**Engine (founder + Claude) — continuing, no change in ownership:**
-- Rest of §8 observations: resource cost (§8.1, blocked on app-side
-  sensors sending real process data — not built on either platform
-  yet), context-split detection (§8.3), the learned-about-you ledger
-  (§8.4).
+**Engine (founder + Claude) — continuing, no change in ownership.**
+Everything originally listed here as pending is now **done**: §8.3
+context-split detection, §8.4 the learned-about-you ledger, and
+`dock_order`/quit-candidate identification (§9.1, the item that unblocks
+Saarang's and Mukil's dock/taskbar execution work below — it's landed,
+so "once that lands" in their task lists below now means "now") — see
+Current status/Next steps for details. What's actually still remaining
+on this track:
+- §8.1 resource cost — genuinely blocked, not just deprioritized:
+  neither sensor sends real process data yet, and that capability isn't
+  in either cofounder's current task list.
 - Notification delivery — blocked on a real architecture gap: bridge
   2's server only ever responds to a request on the same connection,
   there's no mechanism yet for the engine to push an unprompted message
@@ -117,16 +123,6 @@ below is sequenced **after** that, not a replacement for it.
 - Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
   scope, tabled but not deferred — see the correction recorded earlier
   in this file).
-- **New, needed to unblock Saarang's and Mukil's dock/quit execution
-  work below**: `dock_order` (already anticipated in
-  `MIGRATION-python-engine.md`'s `organize_plan` sketch, never
-  implemented) — recency-based ordering for `app`-kind targets, same
-  spirit as `ordering.py`'s group ordering but for dock/taskbar icons —
-  and a quit-candidate identification (an idle, allowlisted,
-  low-scoring app — same shape as `maintenance.py`'s dead-weight
-  detection, applied to apps). Per this project's "engine decides,
-  client executes" principle, the *decision* of what to reorder/quit
-  belongs here, not in the Rust sensors.
 
 **UI (founder, personally, not a Claude-paired track):** three panels,
 onboarding/permissions flow (this is also where the §9.1 quit-allowlist
@@ -383,14 +379,28 @@ implemented, not this ordering:
 3. **Engine proper**: co-occurrence graph and decay/reinforcement scoring
    (§5.2, §5.3), Tier 0 bootstrap, Tier 1 (corrections-become-rules and
    the domain-rule gap-filler), clustering ungrouped tabs into new named
-   groups (Tier 2/3), and group maintenance (§5.4 — eviction, relocation,
-   dead-weight) are all **done** — `engine/tidepool_engine/graph.py`,
-   `scoring.py`, `rules.py`, `clustering.py`, `maintenance.py`. Group
-   ordering and observations (`ordering.py`, `observations.py` per the
-   migration doc §5) are **not started**. See Current status below for
-   specifics.
-4. **Actions**: grouping execution, consented closing, dock reordering,
-   allowlisted graceful quit, session capture/restore — not started.
+   groups (Tier 2/3), group maintenance (§5.4 — eviction, relocation,
+   dead-weight), group/dock ordering (§5.6, §9.1), and observations (§8.2
+   reopen-bookmark, §8.3 context-split) are all **done** —
+   `engine/tidepool_engine/graph.py`, `scoring.py`, `rules.py`,
+   `clustering.py`, `maintenance.py`, `ordering.py`, `observations.py`.
+   Deep clean mode and real embeddings-based content analysis (§5.1 Tier
+   2's v1 scope) are the two remaining open items in this step — see
+   Current status/Next steps below for specifics.
+4. **Actions**: grouping/ungrouping execution and correction-message
+   triggers are **done**, on the extension side (`extension/background.js`,
+   Mukil's Lane 2 — see "Extension-side execution" below). Dock reordering
+   and allowlisted graceful quit are **done on macOS**
+   (`app_sensor_macos.rs`) and **not yet built on Windows**
+   (`app_sensor.rs`). Session capture/restore is **done on the engine
+   side** (`sessions.py`) with tab-restore and app-relaunch execution also
+   done (Lane 2 / Lane 1 respectively) — restoring files/window layout
+   (§10.1/§10.2) is still blocked on accessibility-API work neither
+   sensor has yet. **Consented closing is still not started**: nothing
+   executes an actual tab close or app quit from a rundown recommendation
+   yet, because no rundown UI exists to get that consent from — the
+   engine only ever reports `dead_weight`/`quick_lookup`/`quit_candidates`
+   as recommendations (`rundown.py`), it never closes anything itself.
 5. **UI**: three panels, layouts, onboarding, observation queue, the
    learned-about-you ledger — not started, deliberately last. `app/src/`
    is still the unmodified default Tauri template.
@@ -1177,6 +1187,72 @@ landed (`rundown.py` still said observations "not started" after §8.2/
 §8.3 shipped; `graph.py` and `scoring.py` still described
 clustering/rundown/observations as unbuilt) — no behavior change, just
 comments that no longer matched reality.
+
+### Review pass #2 (2026-09-13) — the rest of the codebase
+
+Follow-on to the pass above, explicitly scoped to what that one
+skipped: the Rust code (`native_host.rs`, `lib.rs`, `app_sensor_macos.rs`,
+`app_sensor.rs`), the JS extension (`background.js`, `manifest.json`),
+and the docs (`CLAUDE.md` itself, `docs/COFOUNDER_SETUP*.md`,
+`docs/NATIVE_MESSAGING.md`, `docs/MIGRATION-python-engine.md`). Same
+honest caveat as before: this can check logic and cross-file
+consistency, not runtime-verify against real Chrome/OS APIs the way
+Saarang's and Mukil's own sessions did with real hardware in front of
+them.
+
+Found and fixed:
+
+1. **`extension/manifest.json` declared a popup the extension has no
+   business having.** `"action": { "default_popup": "popup.html" }`
+   pointed at a trivial, never-built-out placeholder (`<h1>Tidepool</h1>`,
+   dated to the repo's very first commit) that directly contradicted this
+   file's own stated architecture — "the extension is a thin
+   sensor/actuator with no UI of its own, analogous to a printer driver."
+   Removed the `action` key from the manifest and deleted the orphaned
+   `popup.html`. The extension keeps its `nativeMessaging`/`tabs`/
+   `tabGroups` permissions and service worker untouched — this only
+   removes a toolbar-click surface nothing was using.
+2. **`docs/COFOUNDER_SETUP.md` and `docs/COFOUNDER_SETUP_WINDOWS.md`
+   both cited a stale test count** ("75, as of this writing") left over
+   from an early point in the project; the suite is at 185 now. Both
+   updated to say 185.
+3. **This file's own "Build order" section (step 3/step 4) had gone
+   stale** in the same way `rundown.py`'s docstring had before pass #1:
+   it still said group ordering and observations were "not started"
+   (both shipped since), and listed grouping execution, dock reordering,
+   allowlisted quit, and session capture/restore under Actions as
+   uniformly "not started" when each is now done on at least one
+   platform (some, like Lane 2's extension execution, fully). Rewritten
+   to reflect what's actually done vs. still open — notably, "consented
+   closing" (executing an actual tab close/app quit from a rundown
+   recommendation) is confirmed still genuinely unbuilt, since no
+   rundown UI exists yet to get that consent from.
+4. **"Remaining v1 work division"'s engine bullet list had the same
+   problem** — it still listed §8.3 context-split, §8.4 the ledger, and
+   `dock_order`/quit-candidate identification as pending engine work
+   that Saarang's and Mukil's execution tasks were waiting on, when all
+   three shipped in the work documented earlier in "Current status."
+   Rewritten to state plainly that this dependency is cleared and list
+   only what's genuinely still open (resource cost, notification
+   delivery, deep clean, embeddings).
+
+Checked and found clean, no changes made: `native_host.rs` (pure relay,
+correct length-prefix framing, correct engine-not-running fallback),
+`lib.rs` (`#[cfg]` platform dispatch to the two sensor modules is
+correct), `app_sensor_macos.rs`'s Lane 1 additions (`reorder_dock`'s
+slot-preservation algorithm hand-traced and confirmed correct;
+`request_graceful_quit` correctly never force-terminates),
+`app_sensor.rs` (confirmed Saarang hasn't started Lane 1 Actions work
+yet, consistent with his current calibration task, not a bug), and
+`background.js` (thorough read, well-documented, no fix-worthy issues —
+one already-considered tradeoff noted: the correction-suppression `Set`s
+in `executeOrganizePlan` could theoretically leak an entry if an expected
+Chrome event never fires, silently swallowing one future real correction;
+assessed as low-probability, bounded to a single missed correction, and
+already a deliberate design choice in that file, not something to
+override unilaterally). `docs/NATIVE_MESSAGING.md` and
+`docs/MIGRATION-python-engine.md` were read in full and are both still
+accurate — no edits needed.
 
 ### Next steps (engine track), in order
 
