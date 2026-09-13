@@ -1,0 +1,167 @@
+"""SPEC.md §5.4: group maintenance -- eviction, relocation, and dead
+weight, run against groups and tabs that already exist. (Clustering,
+`clustering.py`, is what creates groups in the first place; this module
+only ever re-examines placements that already exist.)
+
+Tier 0 (`manually_grouped=1`) tabs are never evicted or relocated,
+regardless of what the graph says -- SPEC.md §5.1's "never overridden by
+anything, ever." They ARE still eligible for dead-weight flagging,
+though: that's a closure recommendation, not a placement decision, and
+the two are deliberately separate mechanisms (see CLAUDE.md's
+Tier-0-vs-decay-visibility distinction, from this session's product
+conversation about wanting decluttering even inside manually-organized
+groups).
+
+A "weak everywhere" tab (SPEC.md's own phrase for the refile-from-scratch
+case) gets a further split not in the spec's literal text: if it also
+looks like a one-off quick lookup (low score, effectively single-visit),
+it goes straight to the rundown as a closure candidate instead of being
+refiled into the clustering pool -- see CLAUDE.md's quick-lookup-tab
+decision. Otherwise it's ungrouped and left for clustering to reconsider
+next run, matching "refiled from scratch" literally.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from typing import Any
+
+from . import db, graph, scoring
+
+# All starting guesses, consistent with every other constant in the
+# engine -- pick something simple, document it, tune once there's real
+# usage data to check against.
+HOME_WEIGHT_THRESHOLD = 1.0
+RELOCATION_WEIGHT_THRESHOLD = 2.0
+DEAD_WEIGHT_MIN_DAYS = 14.0
+DEAD_WEIGHT_SCORE_THRESHOLD = 0.5
+# Not 0.5 -- the extension's own MIN_FOCUS_DURATION_MS floor (750ms)
+# means no real event ever reaches the engine below
+# reinforcement_increment(750ms) =~ 0.56, so a 0.5 threshold would make
+# "quick lookup" detection structurally unreachable for any real single
+# visit. 2.0 roughly corresponds to "under ~6 seconds of undecayed
+# engagement" -- still a starting guess, just not a dead one.
+QUICK_LOOKUP_SCORE_THRESHOLD = 2.0
+QUICK_LOOKUP_MAX_VISITS = 1
+
+
+def _group_weights(conn: sqlite3.Connection, profile_id: str, target_id: str, now_ms: int) -> dict[str, float]:
+    """Sums decayed edge weight from target_id to every group its
+    neighbors belong to. A neighbor with no group doesn't contribute --
+    only actual group membership counts toward "home" or "elsewhere."
+    """
+    edges = graph.edges_for_target(conn, profile_id, target_id, now_ms)
+    if not edges:
+        return {}
+
+    other_ids = [other_id for other_id, _ in edges]
+    placeholders = ",".join("?" * len(other_ids))
+    rows = conn.execute(
+        f"SELECT id, group_id FROM targets WHERE profile_id = ? AND id IN ({placeholders})",
+        (profile_id, *other_ids),
+    ).fetchall()
+    id_to_group = {row[0]: row[1] for row in rows}
+
+    weights: dict[str, float] = defaultdict(float)
+    for other_id, weight in edges:
+        group_id = id_to_group.get(other_id)
+        if group_id:
+            weights[group_id] += weight
+    return dict(weights)
+
+
+def _visit_count(conn: sqlite3.Connection, profile_id: str, target_id: str) -> int:
+    raw = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE profile_id = ? AND target_id = ? AND kind = 'focus'",
+        (profile_id, target_id),
+    ).fetchone()[0]
+    rolled_up = conn.execute(
+        "SELECT COALESCE(SUM(visit_count), 0) FROM event_daily_rollups WHERE profile_id = ? AND target_id = ?",
+        (profile_id, target_id),
+    ).fetchone()[0]
+    return raw + rolled_up
+
+
+def maintain_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, list[dict[str, Any]]]:
+    """Re-examines every currently-grouped target. Returns what happened,
+    categorized -- callers (eventually request_organize/request_rundown)
+    decide what to report to the user; this function just makes the
+    placement decisions and applies the reversible ones (relocation,
+    refiling) directly. Dead-weight and quick-lookup are never applied
+    automatically -- both are consent-gated closure recommendations.
+    """
+    result: dict[str, list[dict[str, Any]]] = {
+        "relocations": [], "refiled": [], "dead_weight": [], "quick_lookup": [],
+    }
+
+    grouped_targets = conn.execute(
+        "SELECT id, group_id, manually_grouped FROM targets WHERE profile_id = ? AND group_id IS NOT NULL",
+        (profile_id,),
+    ).fetchall()
+
+    for target_id, current_group_id, manually_grouped in grouped_targets:
+        weights = _group_weights(conn, profile_id, target_id, now_ms)
+        home_weight = weights.get(current_group_id, 0.0)
+
+        if not manually_grouped:
+            best_other_group_id = None
+            best_other_weight = 0.0
+            for group_id, weight in weights.items():
+                if group_id == current_group_id:
+                    continue
+                if weight > best_other_weight:
+                    best_other_group_id, best_other_weight = group_id, weight
+
+            weak_at_home = home_weight < HOME_WEIGHT_THRESHOLD
+            strong_elsewhere = (
+                best_other_group_id is not None
+                and best_other_weight >= RELOCATION_WEIGHT_THRESHOLD
+                and best_other_weight > home_weight
+            )
+
+            if weak_at_home and strong_elsewhere:
+                db.set_target_group(conn, profile_id, target_id, best_other_group_id, manually_grouped=False)
+                result["relocations"].append(
+                    {"target_id": target_id, "from_group": current_group_id, "to_group": best_other_group_id}
+                )
+                continue
+
+            if weak_at_home:
+                # "Weak everywhere" (SPEC.md §5.4). Always ungrouped here
+                # -- it doesn't belong where it is either -- but whether
+                # it goes to the clustering pool or straight to the
+                # rundown depends on whether it looks like a genuine
+                # one-off lookup.
+                score = scoring.target_score(conn, profile_id, target_id, now_ms)
+                visits = _visit_count(conn, profile_id, target_id)
+                conn.execute(
+                    "UPDATE targets SET group_id = NULL WHERE profile_id = ? AND id = ?",
+                    (profile_id, target_id),
+                )
+                conn.commit()
+                if score < QUICK_LOOKUP_SCORE_THRESHOLD and visits <= QUICK_LOOKUP_MAX_VISITS:
+                    result["quick_lookup"].append({"target_id": target_id, "from_group": current_group_id})
+                else:
+                    result["refiled"].append({"target_id": target_id, "from_group": current_group_id})
+                continue
+
+        # Well-homed (or Tier 0, which skips eviction/relocation
+        # entirely) -- still eligible for dead-weight flagging. Applies
+        # even to manually_grouped tabs; Tier 0 protects placement, not
+        # decay visibility.
+        score = scoring.target_score(conn, profile_id, target_id, now_ms)
+        last_seen = conn.execute(
+            "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)
+        ).fetchone()[0]
+        days_since = (now_ms - last_seen) / db.DAY_MS
+        if score < DEAD_WEIGHT_SCORE_THRESHOLD and days_since >= DEAD_WEIGHT_MIN_DAYS:
+            result["dead_weight"].append(
+                {
+                    "target_id": target_id,
+                    "group_id": current_group_id,
+                    "explanation": scoring.explain_last_focus(conn, profile_id, target_id, now_ms),
+                }
+            )
+
+    return result

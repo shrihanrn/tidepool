@@ -217,12 +217,13 @@ implemented, not this ordering:
    same pattern the extension already follows via `native_host.rs`.
 3. **Engine proper**: co-occurrence graph and decay/reinforcement scoring
    (§5.2, §5.3), Tier 0 bootstrap, Tier 1 (corrections-become-rules and
-   the domain-rule gap-filler), and clustering ungrouped tabs into new,
-   named groups (Tier 2/3) are all **done** —
-   `engine/tidepool_engine/graph.py`, `scoring.py`, `rules.py`,
-   `clustering.py`. Group maintenance and group ordering
-   (`maintenance.py`, `ordering.py`, `observations.py` per the migration
-   doc §5) are **not started**. See Current status below for specifics.
+   the domain-rule gap-filler), clustering ungrouped tabs into new named
+   groups (Tier 2/3), and group maintenance (§5.4 — eviction, relocation,
+   dead-weight) are all **done** — `engine/tidepool_engine/graph.py`,
+   `scoring.py`, `rules.py`, `clustering.py`, `maintenance.py`. Group
+   ordering and observations (`ordering.py`, `observations.py` per the
+   migration doc §5) are **not started**. See Current status below for
+   specifics.
 4. **Actions**: grouping execution, consented closing, dock reordering,
    allowlisted graceful quit, session capture/restore — not started.
 5. **UI**: three panels, layouts, onboarding, observation queue, the
@@ -327,7 +328,7 @@ as an independent peer client.
 
 The Rust-to-Python migration described in `docs/MIGRATION-python-engine.md`
 is **complete for its own porting checklist (§4, steps 1–6)**: schema,
-rollup, and target/event capture ported faithfully (61 tests, ported
+rollup, and target/event capture ported faithfully (67 tests, ported
 1:1 from the original Rust test names/assertions, all passing); the
 bridge-2 socket server built and tested with genuinely concurrent client
 connections (not just one); `native_host.rs` reworked into a thin relay
@@ -408,14 +409,46 @@ past what the migration checklist itself called for:
   is exactly why `MIN_CLUSTER_EDGE_WEIGHT`/`SWITCH_WINDOW_MS` stay
   explicitly tunable rather than treated as finished.
 
+**Group maintenance (`maintenance.py`) is also done** — re-examines every
+currently-grouped, non-Tier-0 target on each run:
+
+- Weak at home + strong elsewhere (both against explicit thresholds,
+  `HOME_WEIGHT_THRESHOLD`/`RELOCATION_WEIGHT_THRESHOLD`) → relocates.
+- Weak everywhere → always ungrouped (it doesn't belong where it is
+  either); categorized as `quick_lookup` (low score, ≤1 visit — surfaces
+  as a rundown closure candidate, per the quick-lookup-tab decision
+  above) or `refiled` (real usage, just not homed yet — left for
+  `clustering.py` to reconsider next run) depending on
+  `QUICK_LOOKUP_SCORE_THRESHOLD`/`QUICK_LOOKUP_MAX_VISITS`.
+- Well-homed (or Tier 0, which skips straight here) → still checked for
+  dead weight (`DEAD_WEIGHT_MIN_DAYS`/`DEAD_WEIGHT_SCORE_THRESHOLD`) —
+  applies even to `manually_grouped` targets, since Tier 0 protects
+  placement, not decay visibility (see the Tier-0-vs-decay-visibility
+  distinction discussed in this session).
+
+**`QUICK_LOOKUP_SCORE_THRESHOLD` was caught and fixed during testing, not
+after**: an initial value of 0.5 was structurally unreachable, since the
+extension's own `MIN_FOCUS_DURATION_MS` floor (750ms) means no real event
+ever reaches the engine below `reinforcement_increment(750ms) ≈ 0.56` —
+quick-lookup detection would never have fired on real data. Raised to
+2.0. Two test-construction bugs were also found the same way: a
+"Tier 0 never evicted" test failed because a *different*, legitimately
+relocatable target's symmetric edge pull was mistaken for the Tier 0
+target being moved, and a dead-weight test's edge weight decayed below
+the eviction threshold before 14 days were up, misrouting the tab into
+the eviction branch before dead-weight was ever checked — both were
+test-setup issues, not bugs in `maintenance.py` itself, and both are
+fixed in `engine/tests/test_maintenance.py`. Validated against real data
+too: zero false positives against the real Tier 0 groups (nothing's over
+14 days stale yet, and nothing not-Tier-0 exists yet to evict).
+
 **Two organize modes (basic vs. an opt-in "deep clean" that can touch
 Tier 0 except pinned tabs) are a recorded decision, not yet built at
 all** — see the design-decision entry above. Everything described in
 this section is basic-mode behavior; deep clean doesn't exist in any
 form yet.
 
-Clustering, Tier 0–3 resolution, group maintenance, group ordering, rule
-persistence, session detection, and observation generation are still
+Group ordering, session detection, and observation generation are still
 **not started** — that's the rest of step 3 in the build order above.
 
 Windows: bridge 2 is a loopback TCP socket (§2.4), which needs no

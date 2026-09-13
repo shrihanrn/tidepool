@@ -1,0 +1,163 @@
+"""Tests for SPEC.md §5.4 group maintenance."""
+
+import sqlite3
+
+import pytest
+
+from tidepool_engine.db import (
+    DAY_MS,
+    GroupInput,
+    TargetInput,
+    create_group,
+    insert_event,
+    migrate,
+    set_target_group,
+    upsert_target,
+)
+from tidepool_engine.graph import reinforce_edge
+from tidepool_engine.maintenance import (
+    DEAD_WEIGHT_MIN_DAYS,
+    HOME_WEIGHT_THRESHOLD,
+    RELOCATION_WEIGHT_THRESHOLD,
+    maintain_groups,
+)
+
+
+@pytest.fixture
+def conn():
+    c = sqlite3.connect(":memory:")
+    c.isolation_level = None
+    c.execute("PRAGMA foreign_keys = ON")
+    migrate(c, "test-profile")
+    yield c
+
+
+def _target(conn, url_hash, title="Example", domain="example.com"):
+    return upsert_target(conn, "test-profile", TargetInput(kind="tab", title=title, url_hash=url_hash, domain=domain))
+
+
+def test_well_homed_recent_tab_is_left_alone(conn):
+    group_id = create_group(conn, "test-profile", GroupInput(name="Work"))
+    a = _target(conn, "hash-a")
+    b = _target(conn, "hash-b")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    set_target_group(conn, "test-profile", b, group_id, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD)
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=30_000)
+
+    result = maintain_groups(conn, "test-profile", now_ms=2000)
+    assert result == {"relocations": [], "refiled": [], "dead_weight": [], "quick_lookup": []}
+
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id == group_id
+
+
+def test_well_homed_but_stale_tab_is_flagged_dead_weight(conn):
+    group_id = create_group(conn, "test-profile", GroupInput(name="Work"))
+    a = _target(conn, "hash-a")
+    b = _target(conn, "hash-b")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    set_target_group(conn, "test-profile", b, group_id, manually_grouped=False)
+    # A large raw weight, not just barely above threshold -- it needs to
+    # survive ~2 half-lives of decay (14 days) and still clear
+    # HOME_WEIGHT_THRESHOLD, otherwise the edge itself going weak would
+    # trigger the eviction path before dead-weight is ever considered.
+    # This is realistic, not contrived: heavy historical usage between A
+    # and B, followed by A going stale, is exactly the scenario being
+    # tested.
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=20.0)
+
+    now = int(DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, a))
+
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+    assert len(result["dead_weight"]) == 1
+    assert result["dead_weight"][0]["target_id"] == a
+    assert result["relocations"] == []
+
+    # Still in its group -- dead-weight is a recommendation, not a move.
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id == group_id
+
+
+def test_weak_at_home_strong_elsewhere_relocates(conn):
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+
+    a = _target(conn, "hash-a")
+    stale_homemate = _target(conn, "hash-home")
+    strong_neighbor = _target(conn, "hash-other")
+
+    set_target_group(conn, "test-profile", a, home_group, manually_grouped=False)
+    set_target_group(conn, "test-profile", stale_homemate, home_group, manually_grouped=False)
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+
+    reinforce_edge(conn, "test-profile", a, stale_homemate, ts=1000, weight_delta=HOME_WEIGHT_THRESHOLD - 0.5)
+    reinforce_edge(conn, "test-profile", a, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 1.0)
+
+    result = maintain_groups(conn, "test-profile", now_ms=1000)
+    assert len(result["relocations"]) == 1
+    assert result["relocations"][0] == {"target_id": a, "from_group": home_group, "to_group": other_group}
+
+    stored_group_id, manually_grouped = conn.execute(
+        "SELECT group_id, manually_grouped FROM targets WHERE id = ?", (a,)
+    ).fetchone()
+    assert stored_group_id == other_group
+    assert manually_grouped == 0
+
+
+def test_tier0_tab_is_never_evicted_even_with_strong_signal_elsewhere(conn):
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+
+    a = _target(conn, "hash-a")
+    strong_neighbor = _target(conn, "hash-other")
+    set_target_group(conn, "test-profile", a, home_group, manually_grouped=True)  # Tier 0
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 5.0)
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=30_000)
+
+    result = maintain_groups(conn, "test-profile", now_ms=2000)
+    # strong_neighbor itself legitimately relocates toward a's group --
+    # edges are symmetric, so the same signal pulls both ways. What
+    # matters here is specifically that `a` (the Tier 0 tab) was not
+    # the one moved.
+    assert all(r["target_id"] != a for r in result["relocations"])
+
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id == home_group, "Tier 0 placement must never be overridden, regardless of graph signal"
+
+
+def test_weak_everywhere_quick_lookup_ungroups_and_flags_for_rundown(conn):
+    group_id = create_group(conn, "test-profile", GroupInput(name="Misc"))
+    a = _target(conn, "hash-a")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    # No edges at all, exactly one brief visit -- the quick-lookup signature.
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=800)
+
+    result = maintain_groups(conn, "test-profile", now_ms=1000)
+    assert len(result["quick_lookup"]) == 1
+    assert result["quick_lookup"][0] == {"target_id": a, "from_group": group_id}
+    assert result["refiled"] == []
+
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id is None, "should be ungrouped either way, not left in a group it doesn't belong to"
+
+
+def test_weak_everywhere_with_real_usage_is_refiled_not_quick_lookup(conn):
+    group_id = create_group(conn, "test-profile", GroupInput(name="Misc"))
+    a = _target(conn, "hash-a")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    # No edges, but several substantial visits -- not a one-off lookup,
+    # just genuinely not homed anywhere yet.
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=60_000)
+    insert_event(conn, "test-profile", a, "focus", ts=2000, duration_ms=60_000)
+    insert_event(conn, "test-profile", a, "focus", ts=3000, duration_ms=60_000)
+
+    result = maintain_groups(conn, "test-profile", now_ms=3000)
+    assert result["quick_lookup"] == []
+    assert len(result["refiled"]) == 1
+    assert result["refiled"][0] == {"target_id": a, "from_group": group_id}
+
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id is None
