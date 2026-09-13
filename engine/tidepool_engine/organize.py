@@ -1,0 +1,83 @@
+"""SPEC.md §5.4/§5.6: `request_organize`, the entry point that ties
+together everything the engine track has built so far into one plan the
+extension can actually execute.
+
+Order matters and is deliberate:
+
+1. **Maintenance first** (`maintenance.maintain_groups`) -- SPEC.md §5.4
+   is explicit that organize must re-examine *existing* group placements
+   every run, not just handle new tabs: eviction/relocation of
+   weak-at-home-strong-elsewhere targets, and ungrouping anything weak
+   everywhere (split into `refiled`, left for step 2 to reconsider, and
+   `quick_lookup`, a rundown closure candidate this plan does not act on
+   -- see below). This runs before clustering specifically so a target
+   maintenance just freed up is eligible to be picked up by clustering
+   in the *same* organize call, rather than needing a second run.
+2. **Clustering second** (`clustering.cluster_ungrouped_targets` +
+   `apply_clusters`) -- forms new groups out of whatever is ungrouped at
+   this point, including targets step 1 just refiled.
+3. **Ordering last** (`ordering.compute_group_order`) -- positions are
+   only meaningful once group membership has fully settled for this run.
+
+`quick_lookup` and `dead_weight` are consent-gated closure
+recommendations (SPEC.md §5.4: "goes to the rundown, needs consent"),
+not organize actions -- this plan does not include or act on them.
+`request_rundown` (not wired yet) is what will surface those.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from . import clustering, db, maintenance, ordering
+
+
+def _groups_with_members(conn: sqlite3.Connection, profile_id: str) -> list[dict[str, Any]]:
+    """One query for group metadata (already position-ordered) plus one
+    query for all grouped targets, joined in Python -- avoids an N+1
+    per-group members query.
+
+    Field is `target_ids`, not SPEC.md §7's literal `tab_ids` proposal --
+    a group can hold app/file targets too (per the `targets` table's own
+    `kind` column), and SPEC.md marks these exact field names as an
+    explicitly open starting proposal to refine during implementation.
+    """
+    group_rows = db.list_groups(conn, profile_id)
+    member_rows = conn.execute(
+        "SELECT id, group_id FROM targets WHERE profile_id = ? AND group_id IS NOT NULL", (profile_id,)
+    ).fetchall()
+
+    members_by_group: dict[str, list[str]] = {}
+    for target_id, group_id in member_rows:
+        members_by_group.setdefault(group_id, []).append(target_id)
+
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"],
+            "color": row["color"],
+            "position": row["position"],
+            "target_ids": members_by_group.get(row["id"], []),
+        }
+        for row in group_rows
+    ]
+
+
+def build_organize_plan(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, Any]:
+    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms)
+
+    cluster_proposals = clustering.cluster_ungrouped_targets(conn, profile_id, now_ms)
+    clustering.apply_clusters(conn, profile_id, cluster_proposals)
+
+    ordering.compute_group_order(conn, profile_id)
+
+    return {
+        "type": "organize_plan",
+        "groups": _groups_with_members(conn, profile_id),
+        # SPEC.md §5.4: "every move made during organize gets reported as
+        # a line in the rundown -- nothing happens invisibly." This is
+        # that report for the current run; relocations are already
+        # applied (maintain_groups is not a dry run).
+        "evictions": maintenance_result["relocations"],
+    }

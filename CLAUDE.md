@@ -524,31 +524,57 @@ so calling `compute_group_order` on every run is naturally a no-op for
 anything that hasn't had new activity — verified explicitly in
 `engine/tests/test_ordering.py`.
 
+**`request_organize` is wired now — done.** `organize.py`'s
+`build_organize_plan` is the entry point: runs `maintenance.py` first
+(evictions/relocations applied directly, "weak everywhere" targets
+ungrouped into `refiled`/`quick_lookup`), then `clustering.py` on
+whatever's ungrouped at that point — including targets `maintenance.py`
+just refiled, so a target freed up mid-run is eligible for a new
+cluster in the *same* organize call rather than needing a second one —
+then `ordering.py` last, once membership has fully settled. Returns
+`{"type": "organize_plan", "groups": [...], "evictions": [...]}`;
+`groups` entries use `target_ids`, not SPEC.md §7's literal `tab_ids`
+proposal, since a group can hold app/file targets too and SPEC.md marks
+these field names explicitly open. `dead_weight`/`quick_lookup` are
+deliberately excluded from the plan — SPEC.md §5.4 calls dead weight "a
+closure recommendation... needs consent," not an organize action, so
+those stay for `request_rundown` to surface instead.
+
+**Open question surfaced while building this, not yet decided:**
+`build_organize_plan` never deletes a group, so a group that
+`maintenance.py` empties out (or that a quick-lookup target was the
+last member of) still appears in the plan with `target_ids: []` rather
+than disappearing. Whether an emptied group should be auto-removed
+(and if so, whether that applies to Tier 0/user-named groups the same
+as engine-created ones) is genuinely unresolved — SPEC.md doesn't
+address it, and it sits close to the two-button trust model's
+reversible/destructive line without being clearly on either side.
+Revisit before the extension actually starts executing `organize_plan`
+responses, since an empty Chrome tab group lingering forever is a real
+UX question, not just an engine one.
+
 Session detection and observation generation are still **not
 started** — that's the rest of step 3 in the build order above.
 
 ### Next steps (engine track), in order
 
-1. **Wire `request_organize`** — currently a stub
-   (`{"type": "error", "message": "organize not implemented yet"}` in
-   `bridge.py`). Everything it needs already exists and is tested:
-   `clustering.py` for new groups, `maintenance.py` for re-examining
-   existing placements, and `ordering.py` for position. This step is
-   specifically about calling all of them in the right sequence and
-   assembling one real `organize_plan` response.
-2. **Wire `request_rundown`** — same situation. `maintenance.py` already
-   produces `dead_weight` and `quick_lookup` lists; nothing routes them
-   into this response yet.
-3. **Session detection and restore (§10)** — not started, a genuinely
+1. **Wire `request_rundown`** — `maintenance.py` already produces
+   `dead_weight` and `quick_lookup` lists (both intentionally excluded
+   from `organize_plan`, see above); nothing routes them into a real
+   rundown response yet.
+2. **Session detection and restore (§10)** — not started, a genuinely
    separate build. `sessions`/`session_members` exist in the schema but
    nothing populates or reads them.
-4. **Observations (§8)** — not started. The reopen→bookmark offer,
+3. **Observations (§8)** — not started. The reopen→bookmark offer,
    resource-cost reporting, context-split detection. Some of this will
    eventually want data from the app-side sensors (once built), but
    nothing here is blocked on them yet.
-5. **Deep clean mode** — recorded decision (see above), zero
+4. **Deep clean mode** — recorded decision (see above), zero
    implementation, deliberately deferred until basic organize (steps
-   1–2 above) is fully working end-to-end.
+   1 above, plus the now-wired `request_organize`) is fully working
+   end-to-end.
+5. **Decide the empty-group question above** before the extension is
+   given code to execute `organize_plan` responses.
 
 Two things adjacent to this track but NOT in it, worth knowing about so
 they aren't mistaken for done: nothing in the extension yet executes an

@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, rules, scoring
+from . import db, graph, hashing, organize, rules, scoring
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -197,13 +197,13 @@ def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[
 
 
 # Message types that exist in the protocol (migration doc §3) but whose
-# underlying engine logic (SPEC.md §5 organize/tiers, §10 sessions, §5.1
-# rule persistence, §8 observations) hasn't been built yet -- this
-# migration ports what already existed (schema, rollup, event capture),
-# it doesn't invent the engine logic that was never there in either
-# language. Each responds honestly rather than silently no-opping.
+# underlying engine logic (§10 sessions, §8 observations) hasn't been
+# built yet -- this migration ports what already existed (schema,
+# rollup, event capture), it doesn't invent the engine logic that was
+# never there in either language. Each responds honestly rather than
+# silently no-opping. request_organize used to be here too; it's wired
+# now (organize.build_organize_plan).
 _NOT_YET_IMPLEMENTED = {
-    "request_organize": "organize not implemented yet",
     "request_rundown": "rundown not implemented yet",
     "request_sessions": "sessions not implemented yet",
     "request_session_restore": "session restore not implemented yet",
@@ -223,6 +223,9 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
 
     if msg_type == "correction":
         return rules.record_correction(conn, profile_id, message)
+
+    if msg_type == "request_organize":
+        return organize.build_organize_plan(conn, profile_id, db.now_ms())
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}
