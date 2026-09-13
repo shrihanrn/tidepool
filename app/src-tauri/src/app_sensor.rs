@@ -97,6 +97,18 @@ const BROWSER_EXE_NAMES: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "v
 const HOSTED_CHILD_RETRY_ATTEMPTS: u32 = 40;
 const HOSTED_CHILD_RETRY_INTERVAL_MS: u64 = 50;
 
+// A title change sooner than this after the last *accepted* one is
+// treated as noise (a page rewriting its own title on a timer -- a live
+// unread count, a countdown) rather than a real tab switch, and is
+// ignored outright instead of resetting `focus_started_at` (see
+// `handle_title_change`). Same value as `MIN_FOCUS_DURATION_MS` by
+// default -- both are "how short is too short to matter" -- kept as a
+// separate constant since they're conceptually independent (one gates
+// whether a switch is even registered, the other whether a registered
+// switch's flushed slice is worth sending) and may want to diverge once
+// there's real data to tune against.
+const MIN_TITLE_CHANGE_INTERVAL_MS: i64 = MIN_FOCUS_DURATION_MS;
+
 struct EngineClient {
     reader: BufReader<TcpStream>,
     write_stream: TcpStream,
@@ -402,6 +414,10 @@ struct SensorState {
     // happens to be low" for "user is back" -- only the matching
     // resume/unlock notification clears this.
     locked_or_suspended: bool,
+    // When the last *accepted* title-triggered switch happened (see
+    // `handle_title_change`/`MIN_TITLE_CHANGE_INTERVAL_MS`). None means
+    // no title-triggered switch has happened yet this session.
+    last_title_change_at: Option<i64>,
 }
 
 thread_local! {
@@ -411,6 +427,7 @@ thread_local! {
         focus_started_at: None,
         idle: false,
         locked_or_suspended: false,
+        last_title_change_at: None,
     });
 }
 
@@ -499,15 +516,20 @@ fn exit_locked_or_suspended(state: &mut SensorState, now: i64) {
 /// never creates a distinct target per tab -- it's a finer slice of
 /// dwell time *within* the one Chrome target, not real tab identity.
 ///
-/// Known noise source, not yet mitigated: pages that rewrite their own
-/// title on a timer (a live unread count, a countdown) fire this just as
-/// often as a real tab switch, and each one resets `focus_started_at`.
-/// `MIN_FOCUS_DURATION_MS` already drops any slice under the noise floor
-/// with no event sent (same as a real alt-tab blip) -- but unlike a real
-/// blip, a title that flaps faster than that threshold indefinitely
-/// would never accumulate enough to log at all, silently losing that
-/// dwell time rather than just rounding it away. Worth revisiting if
-/// real data shows this happening.
+/// Debounced against pages that rewrite their own title on a timer (a
+/// live unread count, a countdown), which would otherwise fire this just
+/// as often as a real tab switch: a title change sooner than
+/// `MIN_TITLE_CHANGE_INTERVAL_MS` after the last *accepted* one is
+/// ignored outright rather than resetting `focus_started_at`. Without
+/// this, a title that flaps faster than that threshold indefinitely
+/// would never accumulate enough dwell time to clear
+/// `MIN_FOCUS_DURATION_MS` and log at all -- each reset restarts the
+/// clock before it gets there, silently losing that time rather than
+/// just rounding it away. With the debounce, the real elapsed time still
+/// gets captured, just chunked into slices at least
+/// `MIN_TITLE_CHANGE_INTERVAL_MS` long instead of matching every
+/// micro-change in the title -- a coarser title label during a flapping
+/// stretch, not lost time.
 fn handle_title_change(state: &mut SensorState, hwnd: HWND, idobject: i32, idchild: i32) {
     // EVENT_OBJECT_NAMECHANGE fires for lots of UI that isn't a window's
     // own title (menu items, list entries, etc.) -- OBJID_WINDOW +
@@ -533,8 +555,17 @@ fn handle_title_change(state: &mut SensorState, hwnd: HWND, idobject: i32, idchi
     if new_title == current.title {
         return;
     }
+
+    let now = now_ms();
+    if let Some(last_change) = state.last_title_change_at {
+        if now - last_change < MIN_TITLE_CHANGE_INTERVAL_MS {
+            return;
+        }
+    }
+    state.last_title_change_at = Some(now);
+
     let new_app = AppIdentity { identity: current.identity.clone(), title: new_title };
-    flush_and_switch(state, Some(new_app), now_ms());
+    flush_and_switch(state, Some(new_app), now);
 }
 
 /// `SetWinEventHook` callback, registered for both `EVENT_SYSTEM_FOREGROUND`

@@ -1047,13 +1047,33 @@ co-occurrence graph any differently than one long Chrome session would.
 It only turns "Chrome was focused for 3 hours" into a sequence of
 shorter, individually-titled dwell slices — useful for a human reading
 `events` (see `engine/scripts/check_events.py`), not a stand-in for real
-tab-level scoring. **Known caveat, not yet mitigated**: a page that
-rewrites its own title on a timer (a live unread count, a countdown)
-fires this exactly as often as a real tab switch; `MIN_FOCUS_DURATION_MS`
-drops any resulting slice under the noise floor same as a real alt-tab
-blip, but a title that flaps faster than that threshold indefinitely
-would silently lose that dwell time entirely rather than just rounding
-it away. Not yet observed against real data either way.
+tab-level scoring.
+
+**Debounced against title-flapping pages.** A page that rewrites its own
+title on a timer (a live unread count, a countdown) would otherwise fire
+`handle_title_change` just as often as a real tab switch — and every
+firing resets `focus_started_at`, so a title flapping faster than
+`MIN_FOCUS_DURATION_MS` indefinitely would never accumulate enough dwell
+time to clear that floor and log at all, silently losing the time rather
+than just rounding it away (this was a known, undemonstrated caveat
+until it was actually built and tested). Fixed with a second,
+independent threshold, `MIN_TITLE_CHANGE_INTERVAL_MS` (750ms, same value
+as `MIN_FOCUS_DURATION_MS` by default, kept as a separate constant since
+the two are conceptually distinct — one gates whether a switch is
+registered at all, the other whether a registered switch's slice is
+worth sending): a title change sooner than that after the last
+*accepted* one is ignored outright rather than resetting the clock, so a
+flapping title can't prevent real elapsed time from ever accumulating —
+it just gets chunked into slices at least that long, with a coarser
+(sometimes stale) title label during the flapping stretch instead of
+matching every micro-change.
+
+Verified live with a real flapping page (a local test page rewriting its
+title every 150ms): 15+ seconds of continuous foreground time on that
+page produced a back-to-back sequence of ~0.9s slices covering the whole
+span with no gaps — exactly the fix working (before it, this same
+scenario would have logged zero events for the entire span, since every
+150ms reset would restart the clock before it ever reached 750ms).
 
 ## The macOS app sensor
 
