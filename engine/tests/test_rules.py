@@ -89,18 +89,55 @@ def test_recolored_group_updates_color_and_flag(conn):
     assert manually_colored == 1
 
 
-def test_reordered_group_updates_position_and_flag(conn):
+def test_reordered_group_freezes_immediately_for_an_infrequent_reorganizer(conn):
+    """A profile with no reorder history yet is treated as infrequent
+    (INFREQUENT_FREEZE_DRAGS=1) -- one drag is enough to freeze."""
     group_id = create_group(conn, "test-profile", GroupInput(name="Work", position=0))
 
     response = record_correction(
         conn, "test-profile", {"action": "reordered_group", "group_id": group_id, "position": 4}
     )
-    assert response == {"type": "ack"}
+    assert response == {"type": "ack", "frozen": True}
 
     position, manually_positioned = conn.execute(
         "SELECT position, manually_positioned FROM groups WHERE id = ?", (group_id,)
     ).fetchone()
     assert position == 4
+    assert manually_positioned == 1
+
+
+def test_reordered_group_needs_two_drags_for_a_frequent_reorganizer(conn):
+    """Once a profile has reordered more than FREQUENT_REORGANIZER_THRESHOLD
+    times total, a single drag on a *new* group is treated as weaker
+    evidence of a lasting preference -- it takes a second drag on that
+    same group to freeze it."""
+    from tidepool_engine.rules import FREQUENT_REORGANIZER_THRESHOLD
+
+    filler_group = create_group(conn, "test-profile", GroupInput(name="Filler"))
+    for i in range(FREQUENT_REORGANIZER_THRESHOLD + 1):
+        record_correction(
+            conn, "test-profile", {"action": "reordered_group", "group_id": filler_group, "position": i}
+        )
+
+    new_group = create_group(conn, "test-profile", GroupInput(name="New", position=0))
+
+    first = record_correction(
+        conn, "test-profile", {"action": "reordered_group", "group_id": new_group, "position": 3}
+    )
+    assert first == {"type": "ack", "frozen": False}
+    manually_positioned = conn.execute(
+        "SELECT manually_positioned FROM groups WHERE id = ?", (new_group,)
+    ).fetchone()[0]
+    assert manually_positioned == 0
+
+    second = record_correction(
+        conn, "test-profile", {"action": "reordered_group", "group_id": new_group, "position": 5}
+    )
+    assert second == {"type": "ack", "frozen": True}
+    position, manually_positioned = conn.execute(
+        "SELECT position, manually_positioned FROM groups WHERE id = ?", (new_group,)
+    ).fetchone()
+    assert position == 5
     assert manually_positioned == 1
 
 

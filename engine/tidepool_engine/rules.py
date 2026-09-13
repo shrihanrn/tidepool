@@ -3,10 +3,11 @@
 Two distinct things live here, and they work differently on purpose:
 
 - **Corrections become durable state immediately** (`record_correction`).
-  A moved tab, a recolored group, a reordered group all take effect right
-  away and are protected from being auto-changed again (the
-  `manually_*` flags) -- this is "it works from the first correction,"
-  not something that needs to be seen twice.
+  A moved tab and a recolored group take effect right away and are
+  protected from being auto-changed again (the `manually_*` flags) --
+  this is "it works from the first correction," not something that
+  needs to be seen twice. A reordered group is the one exception --
+  see `_freeze_threshold` below.
 - **Domain rules are read-only gap-fillers** (`apply_domain_rule_if_gap`).
   Per the content-is-a-gap-filler decision recorded in CLAUDE.md (a
   deliberate reading *against* SPEC.md §5.1's literal tier-authority
@@ -21,6 +22,31 @@ import sqlite3
 from typing import Any, Optional
 
 from . import db, graph
+
+# SPEC.md §5.6 literally says a group's position freezes into a
+# permanent (Tier 0) rule after the user drags it "twice" -- one fixed
+# number for every user. That doesn't distinguish someone who almost
+# never touches group order (for whom a single drag is a strong,
+# deliberate signal) from someone who's constantly reorganizing (for
+# whom any one drag is weaker evidence of a lasting preference, more
+# likely mid-exploration). Instead the threshold is sized per profile,
+# from that profile's own reorder_correction_total: a user who reorders
+# more than FREQUENT_REORGANIZER_THRESHOLD times total is treated as a
+# "frequent reorganizer" and needs FREQUENT_FREEZE_DRAGS on a given
+# group before it freezes; everyone else gets INFREQUENT_FREEZE_DRAGS.
+# Two buckets, not a continuous model -- a starting guess in the same
+# spirit as every other constant in this engine (SWITCH_WINDOW_MS,
+# DEFAULT_HALF_LIFE_DAYS, ...), picked to be simple and testable rather
+# than tuned against real usage, which doesn't exist yet.
+FREQUENT_REORGANIZER_THRESHOLD = 5
+INFREQUENT_FREEZE_DRAGS = 1
+FREQUENT_FREEZE_DRAGS = 2
+
+
+def _freeze_threshold(profile_reorder_total: int) -> int:
+    if profile_reorder_total > FREQUENT_REORGANIZER_THRESHOLD:
+        return FREQUENT_FREEZE_DRAGS
+    return INFREQUENT_FREEZE_DRAGS
 
 
 def record_correction(conn: sqlite3.Connection, profile_id: str, message: dict[str, Any]) -> dict[str, Any]:
@@ -73,13 +99,29 @@ def _record_recolored_group(conn: sqlite3.Connection, profile_id: str, message: 
 
 
 def _record_reordered_group(conn: sqlite3.Connection, profile_id: str, message: dict[str, Any]) -> dict[str, Any]:
+    """The position itself always takes effect immediately -- Chrome
+    already shows it there, the engine has no reason to fight that.
+    Whether it also *freezes* (manually_positioned=True, never touched
+    by ordering.py again) depends on this specific group's drag count
+    against this user's own adaptive threshold -- see _freeze_threshold.
+    Below threshold, manually_positioned is passed as None (db.py's
+    "leave the existing flag untouched" convention), so a still-learning
+    group stays eligible for ordering.py's recency-based reordering
+    until the user has shown enough intent to lock it.
+    """
     group_id = message.get("group_id")
     position = message.get("position")
     if not group_id or position is None:
         return {"type": "error", "message": "reordered_group correction needs group_id and position"}
 
-    db.update_group_position(conn, profile_id, group_id, position, manually_positioned=True)
-    return {"type": "ack"}
+    group_drag_count = db.increment_group_reorder_count(conn, profile_id, group_id)
+    profile_drag_total = db.increment_profile_reorder_total(conn, profile_id)
+    should_freeze = group_drag_count >= _freeze_threshold(profile_drag_total)
+
+    db.update_group_position(
+        conn, profile_id, group_id, position, manually_positioned=True if should_freeze else None
+    )
+    return {"type": "ack", "frozen": should_freeze}
 
 
 def apply_domain_rule_if_gap(

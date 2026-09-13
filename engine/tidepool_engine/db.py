@@ -103,7 +103,14 @@ def open_at(path: Path, profile_id: str) -> sqlite3.Connection:
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS profiles (
     id TEXT PRIMARY KEY,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- Total reordered_group corrections this profile has ever made,
+    -- across all groups. rules.py reads this to size a per-user freeze
+    -- threshold (SPEC.md §5.6's "drags it twice" is a fixed number for
+    -- everyone; this makes it adaptive to how often a given user
+    -- actually reorganizes) -- see rules.py's module doc for the
+    -- reasoning.
+    reorder_correction_total INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS targets (
@@ -218,6 +225,10 @@ CREATE TABLE IF NOT EXISTS groups (
     -- applied to manually-grouped tabs.
     manually_positioned INTEGER NOT NULL DEFAULT 0,
     manually_colored INTEGER NOT NULL DEFAULT 0,
+    -- How many times this specific group has been manually reordered.
+    -- Compared against a per-user threshold (rules.py) rather than a
+    -- fixed "twice for everyone" -- see profiles.reorder_correction_total.
+    reorder_count INTEGER NOT NULL DEFAULT 0,
     -- 'user' = captured via the Tier 0 bootstrap (a group the user made
     -- in Chrome before Tidepool ever touched anything); 'engine' = this
     -- process created it. Distinct from the manually_* flags: a user
@@ -231,8 +242,30 @@ CREATE INDEX IF NOT EXISTS idx_groups_profile ON groups(profile_id);
 """
 
 
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column_def: str) -> None:
+    """`CREATE TABLE IF NOT EXISTS` (what the rest of this schema relies
+    on) is a no-op against a table that already exists -- fine for every
+    prior schema change so far, since each one either added a whole new
+    table (`groups`, `event_daily_rollups`) or was present from the
+    start. reorder_correction_total/reorder_count are the first columns
+    added to tables that already existed on cofounders' local dev
+    databases, so this is the first real backfill this project has
+    needed. There's no accounts/versioning system to key a real
+    migration off of (SPEC.md §11-12), and this is pre-launch dev data
+    with no users to preserve compatibility for -- so a plain, idempotent
+    `ALTER TABLE ... ADD COLUMN`, gated on PRAGMA table_info actually
+    reporting the column missing, is deliberately as simple as this gets.
+    """
+    existing_columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    column_name = column_def.split()[0]
+    if column_name not in existing_columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+
+
 def migrate(conn: sqlite3.Connection, profile_id: str) -> None:
     conn.executescript(SCHEMA_SQL)
+    _add_column_if_missing(conn, "profiles", "reorder_correction_total INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "groups", "reorder_count INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "INSERT OR IGNORE INTO profiles (id, created_at) VALUES (?, ?)",
         (profile_id, now_ms()),
@@ -437,6 +470,38 @@ def touch_group_last_focused(conn: sqlite3.Connection, profile_id: str, group_id
         (ts, profile_id, group_id, ts),
     )
     conn.commit()
+
+
+def increment_group_reorder_count(conn: sqlite3.Connection, profile_id: str, group_id: str) -> int:
+    """Returns the group's reorder_count *after* incrementing -- rules.py
+    compares this against a per-user threshold to decide whether this
+    particular correction is the one that should freeze the group's
+    position (manually_positioned=True), rather than always freezing on
+    the first drag.
+    """
+    conn.execute(
+        "UPDATE groups SET reorder_count = reorder_count + 1 WHERE profile_id = ? AND id = ?",
+        (profile_id, group_id),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT reorder_count FROM groups WHERE profile_id = ? AND id = ?", (profile_id, group_id)
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def increment_profile_reorder_total(conn: sqlite3.Connection, profile_id: str) -> int:
+    """Returns the profile's total reorder-correction count *after*
+    incrementing -- the per-user signal rules.py uses to size how many
+    drags a given user needs before a reorder becomes a permanent rule.
+    """
+    conn.execute(
+        "UPDATE profiles SET reorder_correction_total = reorder_correction_total + 1 WHERE id = ?",
+        (profile_id,),
+    )
+    conn.commit()
+    row = conn.execute("SELECT reorder_correction_total FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+    return row[0] if row else 0
 
 
 def list_groups(conn: sqlite3.Connection, profile_id: str) -> list[sqlite3.Row]:

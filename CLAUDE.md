@@ -302,16 +302,40 @@ when the corresponding code actually gets written. Two are now done:
   single correction should generalize, not just protect the one tab —
   also upserts a `domain_group` rule if the target has a domain, so
   future tabs from that domain get the gap-filler suggestion above),
-  `recolored_group` and `reordered_group` (both just update the `groups`
-  row directly plus its `manually_*` flag — no separate rule row needed,
-  since a group is already a persistent row of its own, unlike a domain
-  pattern which needs to generalize to tabs that don't exist yet).
+  `recolored_group` (updates the `groups` row directly plus
+  `manually_colored` — no separate rule row needed, since a group is
+  already a persistent row of its own, unlike a domain pattern which
+  needs to generalize to tabs that don't exist yet) and `reordered_group`
+  (see the adaptive-freeze-threshold decision immediately below — it's
+  the one correction that does *not* always freeze on the first hit).
   **Not done: nothing sends these messages yet.** `extension/background.js`
   has no listener for "user moved a tab between groups" or "user
   recolored/reordered a group" (would need `chrome.tabGroups.onUpdated`,
   `chrome.tabGroups.onMoved`, and watching `chrome.tabs.onUpdated`'s
   `groupId` field for membership changes). The engine-side handling is
   real and tested; the trigger for it doesn't exist yet.
+- **A group's reorder-freeze threshold is per-user, not a fixed number —
+  done.** `SPEC.md` §5.6 literally says a group's position becomes a
+  permanent (Tier 0) rule after the user drags it "twice," one number
+  for everyone. Explicitly overridden during this session: someone who
+  almost never reorders groups shows clear, deliberate intent on a
+  single drag; someone who reorders constantly is more likely
+  mid-exploration, so any one of their drags is weaker evidence of a
+  lasting preference. `rules._freeze_threshold` sizes the threshold from
+  that profile's own `reorder_correction_total` (a new counter,
+  incremented on every `reordered_group` correction regardless of which
+  group) — over `FREQUENT_REORGANIZER_THRESHOLD` (5, a starting guess)
+  total reorders, a given group needs `FREQUENT_FREEZE_DRAGS` (2) drags
+  to freeze instead of `INFREQUENT_FREEZE_DRAGS` (1). A new counter,
+  `groups.reorder_count`, tracks drags per-group so the threshold can
+  actually be checked. The position itself always takes effect
+  immediately regardless of freezing — only whether `manually_positioned`
+  flips (permanently exempting the group from `ordering.py`'s recency
+  reordering) depends on the threshold. This required the first real
+  schema backfill this project has needed (`db._add_column_if_missing`,
+  since `CREATE TABLE IF NOT EXISTS` alone can't add a column to a table
+  that already exists on a cofounder's local dev database) — safe and
+  idempotent, tested in `engine/tests/test_migration_backfill.py`.
 - **A tab with no real signal shouldn't be forced into a group at all.**
   This refines §5.4's "weak everywhere → refile from scratch" case: if a
   target is *also* low-scoring and effectively single-visit (the "opened
