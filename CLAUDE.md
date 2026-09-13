@@ -211,10 +211,12 @@ implemented, not this ordering:
 1. **Schema + rollup job + native messaging bridge** — done, and now
    confirmed working end-to-end on the post-migration Python
    architecture (see Current status below).
-2. **App-side sensor** (application focus/idle observation) — not
-   started. Per the migration's ownership rule, this will report events
-   to the engine over bridge 2 rather than writing to SQLite itself, the
-   same pattern the extension already follows via `native_host.rs`.
+2. **App-side sensor** (application focus/idle observation) — **done for
+   Windows** (`app/src-tauri/src/app_sensor.rs`), not yet built for
+   macOS. Per the migration's ownership rule, it reports events to the
+   engine over bridge 2 rather than writing to SQLite itself, the same
+   pattern `native_host.rs` already follows for the extension — see
+   "The Windows app sensor" below for specifics.
 3. **Engine proper**: co-occurrence graph and decay/reinforcement scoring
    (§5.2, §5.3), Tier 0 bootstrap, Tier 1 (corrections-become-rules and
    the domain-rule gap-filler), clustering ungrouped tabs into new named
@@ -461,3 +463,38 @@ unlike the code it replaced.
 `app/src/` (the actual UI) is still Tauri's default template — do not
 assume any panel, onboarding flow, or visual design from `SPEC.md` §6
 exists in code yet.
+
+## The Windows app sensor
+
+`app/src-tauri/src/app_sensor.rs` (Windows-only, `#[cfg(windows)]`,
+spawned from `run()` in `lib.rs` alongside `spawn_engine()`) polls every
+2 seconds via raw Win32 calls (the `windows` crate — Microsoft's own
+maintained bindings, already pulled in transitively by Tauri/wry, so no
+new unmaintained dependency): `GetForegroundWindow` +
+`GetWindowThreadProcessId` + `QueryFullProcessImageNameW` for which
+process/window currently has focus, and `GetLastInputInfo` for
+system-wide keyboard/mouse idle time. On every foreground change it
+flushes the previous app's dwell time as a `focus` event (mirroring
+`extension/background.js`'s flush-on-switch pattern for tabs exactly);
+after 3 minutes with no input it flushes the current app and sends a
+`idle` event, then starts a fresh focus period whenever input resumes.
+Both thresholds (poll interval, idle threshold) are untuned starting
+points, same spirit as `background.js`'s `MIN_FOCUS_DURATION_MS`.
+
+It contains its own small `EngineClient` (TCP, newline-delimited JSON,
+one request per response) — a deliberate duplicate of the one in
+`native_host.rs` rather than a shared module, since that file wasn't
+touched for this. Windows has no real "bundle ID" concept, so the
+target's `app_bundle_id` field (SPEC.md §4.1 — really just a natural-key
+string, not literally an Apple bundle ID) holds the process's absolute
+exe path instead.
+
+**Known limitation, not yet solved**: modern UWP apps (Calculator
+included) run hosted inside a shared `ApplicationFrameHost.exe` process,
+so `GetForegroundWindow` resolves to that host, not the app itself —
+every hosted UWP app currently shows up with the same
+`app_bundle_id`. Traditional Win32 apps (Notepad, Chrome, Explorer,
+Tidepool itself) are unaffected. Verified working end-to-end: engine
+running standalone, the built app spawned, real focus switches across
+Explorer/Chrome/Notepad/Calculator produced real `app`-kind rows with
+correct titles and durations in `events`/`targets`.

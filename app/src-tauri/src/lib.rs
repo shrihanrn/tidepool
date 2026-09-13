@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+#[cfg(windows)]
+mod app_sensor;
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -53,6 +56,8 @@ fn spawn_engine() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     spawn_engine();
+    #[cfg(windows)]
+    app_sensor::spawn();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
