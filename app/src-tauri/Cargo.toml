@@ -59,6 +59,29 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
 ] }
 
+# macOS application focus/idle sensor (SPEC.md §9.1). objc2 + block2 are
+# already pulled in transitively by Tauri/wry on macOS (wry's WKWebView
+# integration depends on the same objc2-app-kit/objc2-foundation family),
+# pinned here to the same versions cargo already resolves so this doesn't
+# cause two copies to be built. CGEventSourceSecondsSinceLastEventType
+# (idle time) has no binding in the `core-graphics` wrapper crate at all,
+# so that one call is declared directly against the CoreGraphics framework
+# in app_sensor.rs instead of pulling in a whole crate for it.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSWorkspace",
+    "NSRunningApplication",
+    "NSApplication",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSNotification",
+    "NSString",
+    "NSURL",
+    "NSOperation",
+] }
+block2 = "0.6"
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

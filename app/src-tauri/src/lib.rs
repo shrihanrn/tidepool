@@ -1,7 +1,14 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+// Two independent, platform-specific sensor implementations (see
+// CLAUDE.md's "Who's building what") -- Windows keeps its existing
+// `app_sensor.rs` unchanged; macOS lives in its own file so neither
+// cofounder's track has to touch the other's code.
 #[cfg(windows)]
+mod app_sensor;
+#[cfg(target_os = "macos")]
+#[path = "app_sensor_macos.rs"]
 mod app_sensor;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -56,7 +63,7 @@ fn spawn_engine() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     spawn_engine();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     app_sensor::spawn();
 
     tauri::Builder::default()

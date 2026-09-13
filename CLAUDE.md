@@ -48,12 +48,11 @@ blocks anybody else:
 - **Windows app-side sensor (`app/src-tauri/src/app_sensor.rs`)** —
   Saarang, on a real Windows machine. Done, verified end-to-end — see
   "The Windows app sensor" below.
-- **macOS app-side sensor** — Mukil, on a real Mac. Not started yet.
-  Same job as the Windows one (application focus/idle, reporting to the
-  engine over bridge 2) but needs macOS-specific APIs
-  (NSWorkspace/CoreGraphics) instead of Win32 calls — see "The Windows
-  app sensor" below for the pattern to mirror, not the platform calls
-  themselves.
+- **macOS app-side sensor (`app/src-tauri/src/app_sensor_macos.rs`)** —
+  Mukil, on a real Mac. Done, verified end-to-end — see "The macOS app
+  sensor" below. Deliberately its own file rather than a `#[cfg]` split
+  inside `app_sensor.rs`, so this track and the Windows one never touch
+  the same file; `lib.rs` picks between them per-platform.
 
 All three tracks report into the same schema and the same bridge-2
 protocol, so none of them need to coordinate closely day to day — the
@@ -240,11 +239,12 @@ implemented, not this ordering:
    confirmed working end-to-end on the post-migration Python
    architecture (see Current status below).
 2. **App-side sensor** (application focus/idle observation) — **done for
-   Windows** (`app/src-tauri/src/app_sensor.rs`), not yet built for
-   macOS. Per the migration's ownership rule, it reports events to the
-   engine over bridge 2 rather than writing to SQLite itself, the same
-   pattern `native_host.rs` already follows for the extension — see
-   "The Windows app sensor" below for specifics.
+   both Windows** (`app/src-tauri/src/app_sensor.rs`) **and macOS**
+   (`app/src-tauri/src/app_sensor_macos.rs`). Per the migration's
+   ownership rule, both report events to the engine over bridge 2 rather
+   than writing to SQLite themselves, the same pattern `native_host.rs`
+   already follows for the extension — see "The Windows app sensor" and
+   "The macOS app sensor" below for specifics.
 3. **Engine proper**: co-occurrence graph and decay/reinforcement scoring
    (§5.2, §5.3), Tier 0 bootstrap, Tier 1 (corrections-become-rules and
    the domain-rule gap-filler), clustering ungrouped tabs into new named
@@ -1003,3 +1003,94 @@ drops any resulting slice under the noise floor same as a real alt-tab
 blip, but a title that flaps faster than that threshold indefinitely
 would silently lose that dwell time entirely rather than just rounding
 it away. Not yet observed against real data either way.
+
+## The macOS app sensor
+
+`app/src-tauri/src/app_sensor_macos.rs` (macOS-only,
+`#[cfg(target_os = "macos")]`, spawned from `run()` in `lib.rs` alongside
+`spawn_engine()`, exactly like the Windows sensor) uses
+`NSWorkspace`'s `didActivateApplicationNotification` instead of polling
+the frontmost application on a timer — same reasoning, and the same early
+mistake being deliberately avoided, as the Windows sensor's
+`SetWinEventHook` vs. its original 2-second-poll first draft: macOS posts
+this the instant the active application actually changes, so dwell
+durations are bounded by real event timestamps. Idle detection has no
+equivalent OS event on macOS either, so — same as Windows —
+`CGEventSourceSecondsSinceLastEventType` (HIDSystemState, matching Win32
+`GetLastInputInfo`'s "any physical input" semantics) is polled on a short
+timer (`IDLE_POLL_INTERVAL_MS`), decoupled from focus-switch accuracy.
+That function has no binding in the `core-graphics` wrapper crate at all,
+so it's declared directly against the CoreGraphics framework instead of
+adding a dependency for one call. On every activation change it flushes
+the previous app's dwell time as a `focus` event and, after
+`IDLE_THRESHOLD_MS` (3 minutes, untuned, same as Windows) with no input,
+flushes the current app and sends an `idle` event, then starts a fresh
+focus period once input resumes — same flush-on-switch pattern as
+`extension/background.js` and the Windows sensor.
+
+It contains its own small `EngineClient` (TCP, newline-delimited JSON,
+one request per response) — a third deliberate duplicate alongside the
+ones in `native_host.rs` and the Windows sensor, same reasoning: no
+shared module between any of these, and none of the other files were
+touched for this track. macOS has a real bundle-identifier concept, so
+unlike Windows (which has to fall back to an exe path or a synthesized
+`"aumid:..."` string for `app_bundle_id`), this sensor's target identity
+is almost always a genuine bundle ID (`"com.google.Chrome"`) straight
+from `NSRunningApplication.bundleIdentifier`, falling back to the
+executable path only for the rare bundle-less process.
+
+**The macOS shape of the Windows sensor's UWP/`ApplicationFrameHost`
+problem — and why it mostly doesn't exist here.** Windows needed
+`resolve_hosted_pid`/AUMID handling because Win32 identity is
+fundamentally window/pid-based, and several logically distinct UWP apps
+share one host *process*. `NSRunningApplication` already identifies the
+whole application rather than a window or a pid, so a multi-process app
+(Chrome's renderer/GPU helpers, Electron apps, anything with background
+helper processes) never presents as more than one running application —
+helper processes have no foreground/activation identity of their own to
+collide with anything. The failure mode that does exist here runs the
+opposite direction: `activationPolicy() == .prohibited` marks a process
+that has deliberately opted out of ever being a real, user-facing
+foreground app (a background agent/daemon with no UI); if one of these is
+ever momentarily reported as `frontmostApplication` (a real, if rare,
+edge condition around login/logout and Spotlight-triggered helper
+launches), attributing focus dwell time to it would be spurious, so
+`foreground_app()` filters it out and the tick is skipped, the same way
+the Windows sensor skips a tick it can't resolve a real identity for.
+
+**Threading, and why this looks structurally different from the Windows
+file despite doing the same job.** `NSWorkspace` delivers its
+notification through whichever operation queue is registered for it, and
+the natural choice — the main queue — runs on the app's actual main
+thread, which Tauri's own AppKit run loop is already pumping. Unlike
+Windows (which dedicates an entire OS thread, with its own message loop,
+to this sensor so it never shares a thread with anything else), doing the
+engine socket I/O for every focus switch directly on *this* app's main
+thread would risk stalling the UI on network I/O. So the notification
+handler and the idle-poll timer both do only trivial work — read the
+frontmost app, timestamp it — and hand off over an `mpsc` channel to one
+dedicated background thread that owns all mutable sensor state and every
+`EngineClient` call. Same "confined to one thread" property the Windows
+file gets from thread-local state on its own dedicated thread, just
+arrived at differently because the event source here isn't a thread this
+sensor spawned itself.
+
+Verified live against a real running engine (a throwaway test harness
+driving real `NSWorkspace` activation via AppleScript, deleted after
+use, not part of this file): correct bundle IDs and accurate durations
+landed in SQLite for real app switches (Finder, Safari, VS Code), and a
+real idle event fired and sent correctly end-to-end once actual system
+idle time crossed the threshold.
+
+**Known gap, not built: no equivalent of the Windows sensor's
+`EVENT_OBJECT_NAMECHANGE` browser-tab-title partial substitute.** On
+Windows, `GetWindowTextW`/`EVENT_OBJECT_NAMECHANGE` need no special
+permission, so reading a browser's title text for a tab-like dwell-time
+slice is a free API call. On macOS, reading another process's window
+title needs the Accessibility API (`AXUIElement`), which is gated behind
+a real, user-facing permission grant (`AXIsProcessTrusted`) — a
+materially bigger, separate piece of scope (a consent flow, not just a
+function call) than anything else in this sensor, and deliberately left
+out rather than half-built. Revisit if finer-grained Chrome dwell slicing
+turns out to matter before the extension's own real per-tab tracking
+covers it anyway.
