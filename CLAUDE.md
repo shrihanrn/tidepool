@@ -300,28 +300,46 @@ when the corresponding code actually gets written. Two are now done:
   "behavior beats content" positioning that's the actual point of the
   product, and this specific mechanism (existing domain rules from
   corrections) is unaffected by the entry below.
-- **Content similarity as another source of graph edge weight — decided,
-  not built.** A real, motivating gap in pure behavioral clustering:
+- **Content similarity as another source of graph edge weight — done for
+  title/domain.** A real, motivating gap in pure behavioral clustering:
   `SWITCH_WINDOW_MS` (5 minutes) means two tabs about the same thing,
   visited more than 5 minutes apart (e.g. three articles on one topic
   read across a day, with lunch or a meeting between them), never
   co-occur no matter how related they actually are — behavior
   structurally can't catch this. Rather than a second, competing
-  clustering system, content similarity between two targets' title/domain
-  (page-content analysis is explicitly future scope — see below) adds
-  weight to their edge in the *same* `edges` table `clustering.py`
-  already reads, alongside whatever behavioral weight already exists. A
-  weak content match doesn't single-handedly reach the clustering
-  threshold; a strong one can, and it naturally combines with any
-  existing behavioral weight rather than competing with or overriding
-  it — keeping "behavior beats content" true in spirit (content alone
-  rarely wins on its own) while closing the real gap above. Unlike a
-  behavioral edge, a content-derived contribution shouldn't decay the
-  way `reinforce_edge` does — two pages being about the same topic isn't
-  a fact that weakens with elapsed time — so this needs to be computed
-  at query time (like `scoring.decay_factor`) or stored as a distinct,
-  non-decaying contribution, not run through `graph.reinforce_edge`
-  as-is. **Page-content analysis (not just title/domain) is explicit,
+  clustering system, `clustering.py`'s `_content_similarity_weight`
+  scores every pair of ungrouped targets (not just ones with an existing
+  edge row — a content-only match, like two same-domain tabs that never
+  co-occurred, has no edge row to find otherwise) and adds that to
+  whatever decayed behavioral weight already exists for the pair, before
+  checking `MIN_CLUSTER_EDGE_WEIGHT` — one threshold check, two
+  contributing sources, not two competing systems. Three tiers, deliberately
+  imbalanced: exact domain match (`SAME_DOMAIN_CONTENT_WEIGHT = 1.2`) is
+  strong enough to cross the clustering threshold *alone*, with zero
+  behavioral signal — two docs on the same site with no co-occurrence is
+  still reasonable to group. A related domain (naive last-two-labels
+  heuristic, `_registrable_domain` — "docs.google.com"/"mail.google.com"
+  → both "google.com"; explicitly doesn't handle multi-part TLDs like
+  "example.co.uk" correctly, a stated limitation, not a hidden one) and a
+  shared significant title word (reusing the same word-extraction logic
+  `suggest_cluster_name` already used, now factored into
+  `_significant_words`) are each kept *below* the threshold alone
+  (`RELATED_DOMAIN_CONTENT_WEIGHT = 0.6`, `TITLE_KEYWORD_CONTENT_WEIGHT =
+  0.4`) — signals stack, so two weak ones (or one weak content signal
+  plus a weak residual behavioral edge) can combine to cross it, but
+  neither alone creates a group out of two otherwise-unrelated tabs. This
+  is what keeps "behavior beats content" true in spirit even though
+  content can now genuinely contribute, not just fill a zero-signal gap.
+  Computed fresh on every `cluster_ungrouped_targets` call, never stored
+  or run through `graph.reinforce_edge` — a content match isn't a fact
+  that decays with elapsed time the way a behavioral edge legitimately
+  does, so it shouldn't be treated like one. Two existing clustering
+  tests had a latent confound found while building this (both used the
+  same default title/domain for every target in the fixture, which
+  started scoring as a same-domain content match once this landed) —
+  fixed by giving them genuinely unrelated domains/titles, not by
+  weakening the new behavior; see `engine/tests/test_clustering.py`.
+  **Page-content analysis (not just title/domain) is explicit,
   larger future scope**, deliberately out of this decision's immediate
   build: it requires a new extension capability to extract and send page
   text over bridge 1/2 (nothing like this exists today), a real
@@ -752,25 +770,26 @@ started** — that's the rest of step 3 in the build order above.
 
 ### Next steps (engine track), in order
 
-1. **Content similarity feeding the co-occurrence graph** — recorded
-   decision above (title/domain similarity as a non-decaying edge-weight
-   contribution, complementary to behavior), zero implementation yet.
-   Start with title/domain (no new extension capability needed); real
-   page-content analysis is explicit later scope, not part of this step.
-2. **Session detection and restore (§10)** — not started, a genuinely
+1. **Session detection and restore (§10)** — not started, a genuinely
    separate build. `sessions`/`session_members` exist in the schema but
    nothing populates or reads them.
-3. **Observations (§8)** — not started. The reopen→bookmark offer,
+2. **Observations (§8)** — not started. The reopen→bookmark offer,
    resource-cost reporting (needed for `rundown.py`'s `resource_cost` to
    stop being `[]`), context-split detection. Some of this will
    eventually want data from the app-side sensors (once built), but
    nothing here is blocked on them yet.
-4. **Deep clean mode** — recorded decision (see above), zero
+3. **Deep clean mode** — recorded decision (see above), zero
    implementation, deliberately deferred until basic organize
    (`request_organize`/`request_rundown`, both now wired) is fully
    working end-to-end.
-5. **Decide the empty-group question above** before the extension is
+4. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
+5. **Page-content analysis** — explicit larger future scope (see the
+   content-similarity entry above): a new extension capability to
+   extract page text, a real similarity/embedding mechanism, and a
+   packaging decision (external API vs. a bundled local model, this
+   package's first real runtime dependency). Not started, not blocking
+   anything above.
 
 Two things adjacent to this track but NOT in it, worth knowing about so
 they aren't mistaken for done: nothing in the extension yet executes an

@@ -1,11 +1,30 @@
 """SPEC.md §5.1 Tier 2/3: turning a pile of ungrouped tabs into new,
 named groups.
 
-**Clustering**: ungrouped targets connected by a strong enough
-co-occurrence edge form a candidate new group -- plain connected
-components over the subgraph restricted to ungrouped targets and edges
-above MIN_CLUSTER_EDGE_WEIGHT, nothing more elaborate. A cluster of one
+**Clustering**: ungrouped targets connected by a strong enough combined
+edge weight form a candidate new group -- plain connected components
+over the subgraph restricted to ungrouped targets and edges above
+MIN_CLUSTER_EDGE_WEIGHT, nothing more elaborate. A cluster of one
 target isn't a group; MIN_CLUSTER_SIZE requires at least two.
+
+**That combined weight has two sources, added together: behavior (the
+co-occurrence graph, `edges` table, decayed same as everywhere else) and
+content (title/domain similarity, computed fresh at query time below,
+never persisted or decayed).** Content was added specifically because
+behavior has a real, structural blind spot: `graph.SWITCH_WINDOW_MS`
+(5 minutes) means two tabs about the same thing, visited further apart
+than that, never build a co-occurrence edge no matter how related they
+actually are -- three articles on one topic read across a day, with a
+meeting in between, for instance. Content similarity closes that gap
+without becoming a second, competing clustering system: it's just
+another number added into the same threshold check `cluster_ungrouped_targets`
+already does. A content match doesn't decay the way a behavioral edge
+does -- two pages being about the same topic isn't a fact that weakens
+with elapsed time -- so it's computed fresh on every call
+(`_content_similarity_weight`) rather than stored in `edges` or run
+through `graph.reinforce_edge`. Deliberately scoped to title/domain only
+for now (already available on every target); real page-content analysis
+is a larger, separate piece of future scope -- see CLAUDE.md.
 
 **Naming**: SPEC.md's Tier 3 envisioned an on-device LLM call (Chrome's
 Prompt API) for this. That API is JavaScript-only, reachable from the
@@ -29,7 +48,7 @@ import sqlite3
 from collections import Counter, defaultdict, deque
 from typing import Any, Optional
 
-from . import db, scoring
+from . import db, graph, scoring
 
 # Starting guesses, not measured values -- tune once there's real usage
 # to check them against, consistent with every other constant like this
@@ -37,6 +56,21 @@ from . import db, scoring
 MIN_CLUSTER_EDGE_WEIGHT = 1.0
 MIN_CLUSTER_SIZE = 2
 DOMINANT_DOMAIN_RATIO = 0.5
+# Content-similarity weights (see module docstring). Same domain is
+# treated as strong enough to cross MIN_CLUSTER_EDGE_WEIGHT entirely on
+# its own -- two tabs on the exact same site with zero behavioral
+# co-occurrence is still a reasonable thing to group. A related domain
+# (subdomain variants of the same product, e.g. docs.google.com and
+# mail.google.com) and a shared significant title word are each
+# deliberately kept *below* the clustering threshold alone -- content
+# should be able to tip an already-somewhat-connected pair over the
+# line, or combine with another weak content signal, but a single weak
+# content match shouldn't single-handedly create a group out of two
+# tabs with no other relationship. This is what keeps "behavior beats
+# content" true in spirit even though content can now contribute.
+SAME_DOMAIN_CONTENT_WEIGHT = 1.2
+RELATED_DOMAIN_CONTENT_WEIGHT = 0.6
+TITLE_KEYWORD_CONTENT_WEIGHT = 0.4
 
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
@@ -51,6 +85,56 @@ def _clean_domain_name(domain: str) -> str:
         parts = parts[1:]
     core = parts[0] if parts else domain
     return core.replace("-", " ").title()
+
+
+def _registrable_domain(domain: str) -> str:
+    """Naive last-two-labels heuristic (e.g. "docs.google.com" ->
+    "google.com") used only to detect likely subdomain variants of the
+    same product for content similarity -- not a real public-suffix-list
+    implementation, so a multi-part TLD (e.g. "example.co.uk") naively
+    reduces to "co.uk", not "example.co.uk". A stated limitation, not a
+    hidden one: good enough to catch the common case (docs/mail/drive.
+    google.com) without a new dependency, wrong at the margins.
+    """
+    parts = domain.split(".")
+    if len(parts) <= 2:
+        return domain
+    return ".".join(parts[-2:])
+
+
+def _significant_words(title: str) -> set[str]:
+    """Shared with `suggest_cluster_name`'s naming heuristic and
+    `_content_similarity_weight` below -- same notion of "a word worth
+    matching on" in both places.
+    """
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]+", title.lower())
+        if len(w) > 2 and w not in _STOPWORDS and not w.isdigit()
+    }
+
+
+def _content_similarity_weight(
+    title_a: str, domain_a: Optional[str], title_b: str, domain_b: Optional[str]
+) -> float:
+    """Pure function, no DB access -- see the module docstring for why
+    this exists and why it's computed fresh rather than stored/decayed.
+    Signals stack (a pair can match on both domain and a title word),
+    since each is individually capped well below anything that would
+    make the combination behave like an override rather than a
+    complement.
+    """
+    weight = 0.0
+    if domain_a and domain_b:
+        if domain_a == domain_b:
+            weight += SAME_DOMAIN_CONTENT_WEIGHT
+        elif _registrable_domain(domain_a) == _registrable_domain(domain_b):
+            weight += RELATED_DOMAIN_CONTENT_WEIGHT
+
+    if _significant_words(title_a) & _significant_words(title_b):
+        weight += TITLE_KEYWORD_CONTENT_WEIGHT
+
+    return weight
 
 
 def suggest_cluster_name(titles: list[str], domains: list[Optional[str]]) -> str:
@@ -68,12 +152,7 @@ def suggest_cluster_name(titles: list[str], domains: list[Optional[str]]) -> str
 
     word_counts: Counter[str] = Counter()
     for title in titles:
-        words = {
-            w
-            for w in re.findall(r"[a-z0-9]+", title.lower())
-            if len(w) > 2 and w not in _STOPWORDS and not w.isdigit()
-        }
-        word_counts.update(words)
+        word_counts.update(_significant_words(title))
     # Sorted explicitly (count desc, then alphabetical) rather than
     # relying on Counter.most_common()'s tie order -- that order follows
     # first-insertion order, and each title's words were deduplicated
@@ -115,7 +194,13 @@ def cluster_ungrouped_targets(
     if len(ungrouped_ids) < min_cluster_size:
         return []
 
-    adjacency: dict[str, set[str]] = defaultdict(set)
+    id_to_row = {row[0]: row for row in ungrouped_rows}
+
+    # Decayed behavioral weight, restricted to pairs where both ends are
+    # ungrouped -- same as before content existed. Keyed by graph's own
+    # canonical (sorted) pair ordering so it lines up with the iteration
+    # order below without needing a second lookup direction.
+    behavioral_weight: dict[tuple[str, str], float] = {}
     edge_rows = conn.execute(
         "SELECT a_id, b_id, weight, last_reinforced FROM edges WHERE profile_id = ?", (profile_id,)
     ).fetchall()
@@ -123,9 +208,25 @@ def cluster_ungrouped_targets(
         if a_id not in ungrouped_ids or b_id not in ungrouped_ids:
             continue
         decayed = weight * scoring.decay_factor(now_ms - last_reinforced)
-        if decayed >= min_edge_weight:
-            adjacency[a_id].add(b_id)
-            adjacency[b_id].add(a_id)
+        behavioral_weight[graph._canonical_pair(a_id, b_id)] = decayed
+
+    # Every pair of ungrouped targets is considered here, not just ones
+    # with an existing edge row -- a content-only match (e.g. two tabs on
+    # the same domain that have never co-occurred) has no edge row to
+    # find otherwise. O(n^2) over ungrouped targets, which is fine at
+    # realistic tab counts (tens, occasionally low hundreds) and keeps
+    # this simple; revisit if that ever stops being true.
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    sorted_ids = sorted(ungrouped_ids)
+    for i, a_id in enumerate(sorted_ids):
+        for b_id in sorted_ids[i + 1 :]:
+            pair = graph._canonical_pair(a_id, b_id)
+            combined = behavioral_weight.get(pair, 0.0) + _content_similarity_weight(
+                id_to_row[a_id][1], id_to_row[a_id][2], id_to_row[b_id][1], id_to_row[b_id][2]
+            )
+            if combined >= min_edge_weight:
+                adjacency[a_id].add(b_id)
+                adjacency[b_id].add(a_id)
 
     visited: set[str] = set()
     components: list[set[str]] = []
@@ -144,7 +245,6 @@ def cluster_ungrouped_targets(
         if len(component) >= min_cluster_size:
             components.append(component)
 
-    id_to_row = {row[0]: row for row in ungrouped_rows}
     proposals = []
     for component in components:
         titles = [id_to_row[tid][1] for tid in component]

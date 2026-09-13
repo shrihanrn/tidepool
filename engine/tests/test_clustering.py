@@ -8,6 +8,10 @@ import pytest
 
 from tidepool_engine.clustering import (
     MIN_CLUSTER_EDGE_WEIGHT,
+    RELATED_DOMAIN_CONTENT_WEIGHT,
+    SAME_DOMAIN_CONTENT_WEIGHT,
+    TITLE_KEYWORD_CONTENT_WEIGHT,
+    _content_similarity_weight,
     apply_clusters,
     cluster_ungrouped_targets,
     suggest_cluster_name,
@@ -75,8 +79,11 @@ def test_two_strongly_connected_ungrouped_targets_form_a_cluster(conn):
 
 
 def test_edge_below_threshold_does_not_cluster(conn):
-    a = _make_ungrouped(conn, "hash-a")
-    b = _make_ungrouped(conn, "hash-b")
+    # Distinct titles/domains -- default matching ones would add
+    # same-domain content weight on top and confound this with the
+    # content-similarity tests below.
+    a = _make_ungrouped(conn, "hash-a", title="Weather Forecast", domain="alpha.com")
+    b = _make_ungrouped(conn, "hash-b", title="Recipe Collection", domain="zephyr.org")
     reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=MIN_CLUSTER_EDGE_WEIGHT - 0.5)
 
     proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
@@ -137,8 +144,9 @@ def test_already_grouped_targets_are_excluded(conn):
 
 
 def test_decayed_edge_weight_is_used_not_raw_weight(conn):
-    a = _make_ungrouped(conn, "hash-a")
-    b = _make_ungrouped(conn, "hash-b")
+    # Distinct titles/domains -- see test_edge_below_threshold_does_not_cluster.
+    a = _make_ungrouped(conn, "hash-a", title="Weather Forecast", domain="alpha.com")
+    b = _make_ungrouped(conn, "hash-b", title="Recipe Collection", domain="zephyr.org")
     # Reinforce well above threshold, but check far enough in the future
     # that decay should have brought it below threshold.
     reinforce_edge(conn, "test-profile", a, b, ts=0, weight_delta=MIN_CLUSTER_EDGE_WEIGHT * 1.01)
@@ -149,6 +157,89 @@ def test_decayed_edge_weight_is_used_not_raw_weight(conn):
     far_future = int(DEFAULT_HALF_LIFE_DAYS * 10 * DAY_MS)  # ~10 half-lives later
     proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=far_future)
     assert proposals == [], "a heavily decayed edge should no longer justify clustering"
+
+
+# --- content similarity -----------------------------------------------------
+
+
+def test_same_domain_scores_the_strong_weight():
+    weight = _content_similarity_weight("Weather Forecast", "example.com", "Recipe Collection", "example.com")
+    assert weight == SAME_DOMAIN_CONTENT_WEIGHT
+
+
+def test_related_subdomain_scores_the_weaker_weight():
+    weight = _content_similarity_weight("Docs", "docs.google.com", "Mail", "mail.google.com")
+    assert weight == RELATED_DOMAIN_CONTENT_WEIGHT
+
+
+def test_shared_title_keyword_scores_its_own_weight():
+    weight = _content_similarity_weight("Season 2 Episode Guide", "alpha.com", "Episode Rankings", "zephyr.org")
+    assert weight == TITLE_KEYWORD_CONTENT_WEIGHT
+
+
+def test_unrelated_titles_and_domains_score_zero():
+    weight = _content_similarity_weight("Weather Forecast", "alpha.com", "Recipe Collection", "zephyr.org")
+    assert weight == 0.0
+
+
+def test_signals_stack_when_both_match():
+    weight = _content_similarity_weight(
+        "Season 2 Episode Guide", "docs.google.com", "Episode Rankings", "mail.google.com"
+    )
+    assert weight == RELATED_DOMAIN_CONTENT_WEIGHT + TITLE_KEYWORD_CONTENT_WEIGHT
+
+
+def test_same_domain_alone_clusters_two_targets_with_zero_behavioral_signal(conn):
+    """The concrete case content similarity was added for: two tabs that
+    have never co-occurred (no edge at all) but are obviously related by
+    content still get suggested as a group."""
+    a = _make_ungrouped(conn, "hash-a", title="Document One", domain="example.com")
+    b = _make_ungrouped(conn, "hash-b", title="Document Two", domain="example.com")
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert len(proposals) == 1
+    assert set(proposals[0]["target_ids"]) == {a, b}
+
+
+def test_related_domain_alone_does_not_cluster_two_targets(conn):
+    """A weaker content signal shouldn't single-handedly create a group
+    out of two tabs with no other relationship -- it needs to combine
+    with something else."""
+    a = _make_ungrouped(conn, "hash-a", title="Docs Home", domain="docs.google.com")
+    b = _make_ungrouped(conn, "hash-b", title="Mail Inbox", domain="mail.google.com")
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert proposals == []
+
+
+def test_related_domain_plus_shared_keyword_together_cross_the_threshold(conn):
+    """Two weak content signals combining is exactly the "complement, not
+    override" behavior -- neither alone reaches MIN_CLUSTER_EDGE_WEIGHT,
+    together they do."""
+    a = _make_ungrouped(conn, "hash-a", title="Quarterly Budget Report", domain="docs.google.com")
+    b = _make_ungrouped(conn, "hash-b", title="Budget Planning Notes", domain="mail.google.com")
+    assert RELATED_DOMAIN_CONTENT_WEIGHT + TITLE_KEYWORD_CONTENT_WEIGHT >= MIN_CLUSTER_EDGE_WEIGHT
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert len(proposals) == 1
+    assert set(proposals[0]["target_ids"]) == {a, b}
+
+
+def test_weak_content_signal_combines_with_weak_behavioral_signal(conn):
+    """A pair that's individually too weak on either axis alone (a small
+    residual edge plus a single shared title keyword) should still
+    cluster once combined -- this is the actual motivating gap: tabs
+    on the same topic visited too far apart for a strong behavioral edge
+    to form, but with *some* prior interaction between them."""
+    a = _make_ungrouped(conn, "hash-a", title="Season 2 Episode Guide", domain="alpha.com")
+    b = _make_ungrouped(conn, "hash-b", title="Episode Rankings", domain="zephyr.org")
+    residual_behavioral = MIN_CLUSTER_EDGE_WEIGHT - TITLE_KEYWORD_CONTENT_WEIGHT + 0.01
+    assert residual_behavioral < MIN_CLUSTER_EDGE_WEIGHT, "must be too weak alone, to prove combination is doing the work"
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=residual_behavioral)
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert len(proposals) == 1
+    assert set(proposals[0]["target_ids"]) == {a, b}
 
 
 # --- apply_clusters ---------------------------------------------------------
