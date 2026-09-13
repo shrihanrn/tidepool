@@ -66,7 +66,7 @@ windows = { version = "0.61", features = [
 # cause two copies to be built. CGEventSourceSecondsSinceLastEventType
 # (idle time) has no binding in the `core-graphics` wrapper crate at all,
 # so that one call is declared directly against the CoreGraphics framework
-# in app_sensor.rs instead of pulling in a whole crate for it.
+# in app_sensor_macos.rs instead of pulling in a whole crate for it.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
@@ -79,6 +79,10 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSURL",
     "NSOperation",
+    # For screen lock/unlock, posted to the distributed notification
+    # center rather than NSWorkspace's own (see app_sensor_macos.rs) --
+    # sleep/wake use NSWorkspace's regular center, already covered above.
+    "NSDistributedNotificationCenter",
 ] }
 block2 = "0.6"
 

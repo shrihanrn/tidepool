@@ -1328,14 +1328,100 @@ real idle event fired and sent correctly end-to-end once actual system
 idle time crossed the threshold.
 
 **Known gap, not built: no equivalent of the Windows sensor's
-`EVENT_OBJECT_NAMECHANGE` browser-tab-title partial substitute.** On
-Windows, `GetWindowTextW`/`EVENT_OBJECT_NAMECHANGE` need no special
-permission, so reading a browser's title text for a tab-like dwell-time
-slice is a free API call. On macOS, reading another process's window
-title needs the Accessibility API (`AXUIElement`), which is gated behind
-a real, user-facing permission grant (`AXIsProcessTrusted`) — a
-materially bigger, separate piece of scope (a consent flow, not just a
-function call) than anything else in this sensor, and deliberately left
-out rather than half-built. Revisit if finer-grained Chrome dwell slicing
-turns out to matter before the extension's own real per-tab tracking
-covers it anyway.
+`EVENT_OBJECT_NAMECHANGE` browser-tab-title partial substitute — and,
+unlike Windows, it turns out this machine doesn't need one.** Saarang's
+title-tracking trick exists specifically because his machine has native
+messaging blocked, so real per-tab data was unavailable to him. Checked
+whether the same is true here per `docs/NATIVE_MESSAGING.md` before
+assuming the same workaround was needed: this machine had no
+Chromium-family browser installed at all (Safari only), so Chrome was
+installed first (`brew install --cask google-chrome`), then steps 1-2 of
+the doc were completed and verified — `tidepool-native-host` built,
+tested directly with `scripts/test_native_host.py` against a real running
+engine, and it returned a real `ack`. The native messaging host manifest
+is registered (`~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.tidepool.bridge.json`,
+pointing at this machine's absolute binary path). **Not yet finished**:
+actually loading the extension into a real, everyday Chrome profile
+(`chrome://extensions` → Developer mode → Load unpacked) is the one step
+left — Chrome's `--load-extension` CLI flag was tried first to avoid the
+manual click, but silently failed to load an extension whose manifest
+pins its ID via a `key` field the way this one does (no error anywhere —
+`chrome://extensions` just shows no such extension — most likely newer
+Chrome security hardening around CLI-loaded unpacked extensions
+impersonating a known ID, though not confirmed against Chrome's own
+release notes). Once that manual step happens and step 7 of the doc is
+run, if real per-tab data lands in SQLite the way it should, this
+sensor's browser-tab situation is **strictly better than Windows's, not
+equal to it** — real per-tab identity and URLs from the extension beat
+any title-based dwell-slicing approximation, so the macOS equivalent of
+`EVENT_OBJECT_NAMECHANGE` should NOT be built at all in that case. Only
+worth revisiting if the extension turns out to be genuinely blocked here
+too (an enterprise policy, `chrome://policy` → search "NativeMessaging",
+per the doc's troubleshooting section) the same way it is on Saarang's
+machine — in which case the Accessibility-API version described in the
+Windows sensor's section above would need building, with the added
+complication (unlike Windows) of `AXIsProcessTrusted` being a real,
+user-facing permission grant rather than a free API call.
+
+## Sleep and screen lock are real transitions on macOS too
+
+Mirrors Saarang's Windows fix (commit "Handle sleep/lock as real
+transitions") — read that commit before touching this, not rediscovered
+from scratch. Before this, `app_sensor_macos.rs` had no idea a suspend or
+screen lock had happened; it just kept counting whatever was focused as
+still focused, relying on the no-input idle tick to notice
+`IDLE_THRESHOLD_MS` late (or, for a real suspend, potentially logging the
+entire asleep duration as one bogus dwell block against whatever was open
+when the lid closed) — the exact same bug Saarang's fix addressed on
+Windows, since neither sensor had anything better than the no-input timer
+originally.
+
+**Two genuinely different macOS notification mechanisms are both needed,
+where Windows only needed one.** System sleep/wake
+(`NSWorkspaceWillSleepNotification`/`NSWorkspaceDidWakeNotification`) are
+posted to the same `NSWorkspace` notification center the activation
+handling already uses — same registration pattern, same main-queue
+delivery, no new plumbing. Screen lock is a genuinely separate macOS
+concept from sleep (the machine can be locked while fully awake), and has
+no `NSWorkspace`-level notification at all — it's covered instead by two
+undocumented-by-Apple but decade-stable string notifications
+(`"com.apple.screenIsLocked"`/`"com.apple.screenIsUnlocked"`,
+`SCREEN_IS_LOCKED_NOTIFICATION`/`SCREEN_IS_UNLOCKED_NOTIFICATION` in
+`app_sensor_macos.rs`) posted to the *distributed* notification center
+(`NSDistributedNotificationCenter`), not the regular one. Windows didn't
+need this split — `WM_WTSSESSION_CHANGE` covers lock/unlock and
+`WM_POWERBROADCAST` covers suspend/resume, but both arrive at the same
+hidden message-only window Saarang's fix creates for exactly that
+purpose. macOS has no equivalent of that hidden-window trick to unify
+delivery, so this sensor registers with two separate notification
+centers instead — the Objective-C runtime detail is different, but both
+still route into the same `EnterLockedOrSuspended`/
+`ExitLockedOrSuspended` messages and the same
+`enter_locked_or_suspended`/`exit_locked_or_suspended` worker-thread
+functions, so the actual state-machine logic (flush at the exact
+notification moment, not inferred; a separate `locked_or_suspended` flag
+so the no-input idle tick can't fight with it; resume re-syncs to
+whatever's foreground) is a direct port of Saarang's Windows design, not
+a reinvention.
+
+Verified live, but only the lock/unlock half, not sleep/wake: rather than
+force an actual system sleep (disruptive to a live, active machine
+session for no real gain, since the underlying state-machine code is
+identical either way), the distributed screen-lock/unlock notifications
+were injected directly from a separate process via
+`osascript -l JavaScript` calling
+`NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately`
+— genuinely cross-process, exactly like the real OS would deliver them,
+unlike `NSWorkspace`'s own notifications which are re-posted per-process
+and can't be simulated this way from outside. Confirmed end-to-end
+against a real running engine: activating Finder then injecting a lock
+notification correctly flushed Finder's dwell and emitted a real `idle`
+event; injecting the matching unlock notification correctly resumed
+tracking, confirmed by every subsequent real app switch (FaceTime, VS
+Code, Safari) logging correctly afterward — proving `locked_or_suspended`
+gets cleared and doesn't get stuck. Sleep/wake share the identical
+downstream logic and use the same well-established `NSWorkspace` API
+pattern already proven for activation tracking, but the notification
+*registration* itself for those two specifically has not been exercised
+against a real sleep/wake cycle — worth a real test when convenient
+rather than forcing one mid-session.

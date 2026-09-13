@@ -55,8 +55,9 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSNotification, NSOperationQueue};
+use objc2_foundation::{ns_string, NSDistributedNotificationCenter, NSNotification, NSOperationQueue};
 
 // Must match tidepool_engine.bridge.HOST/PORT exactly -- same duplication
 // the Windows sensor and native_host.rs already carry, for the same
@@ -80,6 +81,16 @@ const MIN_FOCUS_DURATION_MS: i64 = 750;
 // How long with no keyboard/mouse input before the user counts as idle.
 // Untuned starting point, matches the Windows sensor's identical value.
 const IDLE_THRESHOLD_MS: i64 = 3 * 60 * 1000;
+
+// Screen lock/unlock has no AppKit-level notification (NSWorkspace only
+// covers whole-system sleep/wake, not session lock, which is a separate
+// concept on macOS -- a machine can be locked while fully awake). These
+// two are undocumented by Apple but have been the stable, widely-used
+// mechanism for this for over a decade (used by e.g. Hammerspoon and
+// countless menu bar utilities); posted to the *distributed* notification
+// center, not the regular one NSWorkspace uses.
+const SCREEN_IS_LOCKED_NOTIFICATION: &str = "com.apple.screenIsLocked";
+const SCREEN_IS_UNLOCKED_NOTIFICATION: &str = "com.apple.screenIsUnlocked";
 
 // CGEventSourceStateID / CGEventType constants from
 // <CoreGraphics/CGEventSource.h> and <CoreGraphics/CGEventTypes.h> --
@@ -235,23 +246,40 @@ fn send_event(client: &mut Option<EngineClient>, kind: &str, app: &AppIdentity, 
     }
 }
 
-/// What the two lightweight producers (the main-thread notification
-/// handler and the idle-poll thread) hand off to the one worker thread
-/// that owns all real state and engine I/O.
+/// What the lightweight producers (the main-thread notification handlers
+/// and the idle-poll thread) hand off to the one worker thread that owns
+/// all real state and engine I/O.
 enum SensorMsg {
     ForegroundChanged { app: Option<AppIdentity>, ts: i64 },
     IdleTick { idle_ms: i64, ts: i64 },
+    // System sleep/wake (NSWorkspaceWillSleepNotification/DidWake) and
+    // screen lock/unlock (the distributed "com.apple.screenIs{Un,}Locked"
+    // notifications) are treated identically, same as the Windows
+    // sensor's WM_POWERBROADCAST/WM_WTSSESSION_CHANGE handling -- both
+    // are "attention has definitely stopped/resumed" signals, just from
+    // two different OS subsystems.
+    EnterLockedOrSuspended { ts: i64 },
+    ExitLockedOrSuspended { ts: i64 },
 }
 
 /// All mutable sensor state, confined to the worker thread spawned in
-/// `spawn()` -- the two message producers never touch this directly, only
+/// `spawn()` -- the message producers never touch this directly, only
 /// send `SensorMsg`s to it, so no locking is needed here despite the
-/// state being fed from two different threads.
+/// state being fed from multiple threads.
 struct SensorState {
     client: Option<EngineClient>,
     current_app: Option<AppIdentity>,
     focus_started_at: Option<i64>,
     idle: bool,
+    // Set by a real sleep/lock notification (see
+    // `enter_locked_or_suspended`), distinct from plain no-input `idle`
+    // so the periodic no-input idle check (`SensorMsg::IdleTick`) can't
+    // mistake "asleep/locked but idle_ms happens to read low" (e.g.
+    // synthetic input right at wake, before the unlock notification
+    // lands) for "user is back" -- only the matching resume/unlock
+    // notification clears this. Same split, same reasoning, as the
+    // Windows sensor's `locked_or_suspended` field.
+    locked_or_suspended: bool,
 }
 
 /// Flushes the previous app's dwell time (if it clears the noise floor)
@@ -271,20 +299,82 @@ fn flush_and_switch(state: &mut SensorState, new_app: Option<AppIdentity>, now: 
     state.focus_started_at = Some(now);
 }
 
+/// Flushes the current app's dwell time up to `boundary_ts` (if it clears
+/// the noise floor) and transitions into the "not attributing focus"
+/// state, leaving `current_app` itself untouched. Shared by two callers
+/// with different ideas of when the boundary actually was: the no-input
+/// idle tick (which backdates it to the moment input actually stopped)
+/// and `enter_locked_or_suspended` (where the notification itself arrives
+/// exactly when the boundary happened, no backdating needed) -- same
+/// split as the Windows sensor's function of the same name.
+fn flush_to_idle(state: &mut SensorState, boundary_ts: i64) {
+    if let (Some(app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
+        let duration = boundary_ts - started;
+        if duration >= MIN_FOCUS_DURATION_MS {
+            send_event(&mut state.client, "focus", &app, started, Some(duration));
+        }
+        send_event(&mut state.client, "idle", &app, boundary_ts, None);
+    }
+    state.idle = true;
+    state.focus_started_at = None;
+}
+
+/// Leaves the "not attributing focus" state and starts a fresh focus
+/// period against whatever's actually foreground right now. Shared by the
+/// no-input idle tick's resume branch and by `exit_locked_or_suspended`.
+fn resume_from_idle(state: &mut SensorState, now: i64) {
+    state.idle = false;
+    flush_and_switch(state, foreground_app(), now);
+}
+
+/// System sleep or screen lock: closes out whatever was being attended to
+/// right now -- unlike the no-input idle tick, the notification tells us
+/// exactly when this happened, no need to infer it after the fact -- and
+/// suppresses foreground churn (via the existing `state.idle` check on
+/// `ForegroundChanged`) until the matching resume/unlock arrives. Also
+/// sets `locked_or_suspended`, since a plain `idle` flag alone would leave
+/// the no-input idle tick free to "resume" us the moment `idle_ms`
+/// happens to dip below threshold -- which can happen while still
+/// genuinely locked/asleep (e.g. a Bluetooth accessory momentarily
+/// registering input right at wake). Same reasoning as the Windows
+/// sensor's identical function.
+fn enter_locked_or_suspended(state: &mut SensorState, now: i64) {
+    flush_to_idle(state, now);
+    state.locked_or_suspended = true;
+}
+
+/// System wake or screen unlock. Guarded on `locked_or_suspended`
+/// actually being set, so a stray resume/unlock notification with no
+/// matching suspend/lock doesn't spuriously reset `focus_started_at`.
+fn exit_locked_or_suspended(state: &mut SensorState, now: i64) {
+    if !state.locked_or_suspended {
+        return;
+    }
+    state.locked_or_suspended = false;
+    resume_from_idle(state, now);
+}
+
 /// The worker thread's main loop: owns `SensorState` outright and applies
 /// each incoming message exactly the way the Windows sensor's
 /// `win_event_proc`/`timer_proc` apply theirs, just driven by channel
 /// messages instead of being callbacks on a shared message-loop thread.
 fn run_worker(rx: mpsc::Receiver<SensorMsg>, initial_app: Option<AppIdentity>) {
-    let mut state = SensorState { client: None, current_app: initial_app, focus_started_at: Some(now_ms()), idle: false };
+    let mut state = SensorState {
+        client: None,
+        current_app: initial_app,
+        focus_started_at: Some(now_ms()),
+        idle: false,
+        locked_or_suspended: false,
+    };
 
     for msg in rx {
         match msg {
             SensorMsg::ForegroundChanged { app, ts } => {
-                // While idle, foreground churn (e.g. a launch notification
-                // firing with no user input at all) is ignored --
-                // idle-resume below is what re-syncs to reality, matching
-                // the Windows sensor's identical guard in `win_event_proc`.
+                // While idle (including locked/suspended, which also sets
+                // this flag -- see enter_locked_or_suspended), foreground
+                // churn is ignored -- idle-resume is what re-syncs to
+                // reality, matching the Windows sensor's identical guard
+                // in `win_event_proc`.
                 if state.idle {
                     continue;
                 }
@@ -294,34 +384,33 @@ fn run_worker(rx: mpsc::Receiver<SensorMsg>, initial_app: Option<AppIdentity>) {
                 flush_and_switch(&mut state, app, ts);
             }
             SensorMsg::IdleTick { idle_ms, ts } => {
-                let currently_idle = idle_ms >= IDLE_THRESHOLD_MS;
+                // The system is asleep or the screen is locked --
+                // idle_duration_ms is meaningless in that state (no real
+                // input is possible while locked/asleep), and only a
+                // matching resume/unlock (`exit_locked_or_suspended`) is
+                // allowed to clear this, same guard as the Windows
+                // sensor's `timer_proc`.
+                if state.locked_or_suspended {
+                    continue;
+                }
 
+                let currently_idle = idle_ms >= IDLE_THRESHOLD_MS;
                 if currently_idle && !state.idle {
-                    // Just crossed into idle: close out whatever was being
-                    // attended to, using the moment input actually
-                    // stopped (not "now") as the boundary, so the logged
-                    // dwell time excludes the idle gap itself -- same
-                    // approach as the Windows sensor's `timer_proc`.
-                    if let (Some(app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
-                        let idle_since = ts - idle_ms;
-                        let duration = idle_since - started;
-                        if duration >= MIN_FOCUS_DURATION_MS {
-                            send_event(&mut state.client, "focus", &app, started, Some(duration));
-                        }
-                        send_event(&mut state.client, "idle", &app, idle_since, None);
-                    }
-                    state.idle = true;
-                    state.focus_started_at = None;
+                    // Just crossed into idle: back-date the boundary to
+                    // the moment input actually stopped (not "now"), so
+                    // the logged dwell time excludes the idle gap itself.
+                    let idle_since = ts - idle_ms;
+                    flush_to_idle(&mut state, idle_since);
                 } else if !currently_idle && state.idle {
-                    // Coming back from idle: whatever's foreground now
-                    // starts a fresh focus period. Foreground-change
-                    // messages were ignored for the whole idle stretch
-                    // above, so this is also the point `current_app` gets
-                    // re-synced to reality.
-                    state.idle = false;
-                    flush_and_switch(&mut state, foreground_app(), ts);
+                    // Coming back from idle: foreground-change messages
+                    // were ignored for the whole idle stretch above, so
+                    // this is also the point `current_app` gets re-synced
+                    // to reality.
+                    resume_from_idle(&mut state, ts);
                 }
             }
+            SensorMsg::EnterLockedOrSuspended { ts } => enter_locked_or_suspended(&mut state, ts),
+            SensorMsg::ExitLockedOrSuspended { ts } => exit_locked_or_suspended(&mut state, ts),
         }
     }
 }
@@ -359,6 +448,7 @@ pub fn spawn() {
     // never calls `UnhookWinEvent` except on an exit path that in
     // practice never runs either.
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let activation_tx = tx.clone();
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         // Re-queries the frontmost application fresh rather than reading
         // it out of the notification's userInfo -- exactly mirroring the
@@ -366,7 +456,7 @@ pub fn spawn() {
         // `foreground_app()` fresh instead of trusting the callback's own
         // hwnd parameter.
         let app = foreground_app();
-        let _ = tx.send(SensorMsg::ForegroundChanged { app, ts: now_ms() });
+        let _ = activation_tx.send(SensorMsg::ForegroundChanged { app, ts: now_ms() });
     });
     unsafe {
         center.addObserverForName_object_queue_usingBlock(
@@ -376,8 +466,75 @@ pub fn spawn() {
             &block,
         );
     }
-    // AppKit's notification center retains the block internally for as
+
+    // System sleep/wake -- same NSWorkspace notification center as
+    // above, registered the same way. Without this, a suspend just gets
+    // logged as continued focus on whatever was foreground until the
+    // no-input idle tick notices, up to IDLE_THRESHOLD_MS late, and for a
+    // real suspend (not just a lock) the entire asleep duration could log
+    // as one bogus dwell block against whatever was open when the lid
+    // closed -- same bug the Windows sensor's WM_POWERBROADCAST handling
+    // fixes there.
+    let sleep_tx = tx.clone();
+    let sleep_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        let _ = sleep_tx.send(SensorMsg::EnterLockedOrSuspended { ts: now_ms() });
+    });
+    unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceWillSleepNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &sleep_block,
+        );
+    }
+    let wake_tx = tx.clone();
+    let wake_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        let _ = wake_tx.send(SensorMsg::ExitLockedOrSuspended { ts: now_ms() });
+    });
+    unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceDidWakeNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &wake_block,
+        );
+    }
+
+    // Screen lock/unlock: a separate concept from sleep on macOS (the
+    // machine can be locked while fully awake), so it needs its own
+    // notifications -- posted to the *distributed* notification center,
+    // not the one NSWorkspace uses above. `NSDistributedNotificationCenter`
+    // derefs to `NSNotificationCenter`, so the same block-based API
+    // applies unchanged. Treated identically to sleep/wake (see
+    // `SensorMsg::EnterLockedOrSuspended`'s doc comment).
+    let distributed_center = NSDistributedNotificationCenter::defaultCenter();
+    let lock_tx = tx.clone();
+    let lock_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        let _ = lock_tx.send(SensorMsg::EnterLockedOrSuspended { ts: now_ms() });
+    });
+    unsafe {
+        distributed_center.addObserverForName_object_queue_usingBlock(
+            Some(ns_string!(SCREEN_IS_LOCKED_NOTIFICATION)),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &lock_block,
+        );
+    }
+    let unlock_tx = tx.clone();
+    let unlock_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        let _ = unlock_tx.send(SensorMsg::ExitLockedOrSuspended { ts: now_ms() });
+    });
+    unsafe {
+        distributed_center.addObserverForName_object_queue_usingBlock(
+            Some(ns_string!(SCREEN_IS_UNLOCKED_NOTIFICATION)),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &unlock_block,
+        );
+    }
+
+    // AppKit's notification centers retain each block internally for as
     // long as the observer stays registered (i.e. for the app's
-    // lifetime), so it's safe to let this local `RcBlock` handle drop
+    // lifetime), so it's safe to let these local `RcBlock` handles drop
     // here without deregistering anything.
 }
