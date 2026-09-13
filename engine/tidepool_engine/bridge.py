@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, organize, rules, rundown, scoring, sessions
+from . import db, graph, hashing, observations, organize, rules, rundown, scoring, sessions
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -202,12 +202,15 @@ def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[
 
 
 # Message types that exist in the protocol (migration doc §3) but whose
-# underlying engine logic (§8 observations) hasn't been built yet --
-# this migration ports what already existed (schema, rollup, event
-# capture), it doesn't invent the engine logic that was never there in
-# either language. Each responds honestly rather than silently
-# no-opping. request_organize/request_rundown/request_sessions/
-# request_session_restore used to be here too; all four are wired now.
+# underlying engine logic hasn't been built yet -- this migration ports
+# what already existed (schema, rollup, event capture), it doesn't
+# invent the engine logic that was never there in either language. Each
+# responds honestly rather than silently no-opping.
+# request_organize/request_rundown/request_sessions/
+# request_session_restore used to be here too; all four are wired now,
+# alongside request_observations/resolve_observation (§8.2, new message
+# names not in the migration doc's original literal list -- message
+# shapes are explicitly marked OPEN there, refine during implementation).
 _NOT_YET_IMPLEMENTED = {
     "set_notification_setting": "notification settings not implemented yet",
     "set_preference": "preferences not implemented yet",
@@ -240,6 +243,16 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
         if not session_id:
             return {"type": "error", "message": "request_session_restore needs session_id"}
         return sessions.build_session_restore_plan(conn, profile_id, session_id)
+
+    if msg_type == "request_observations":
+        return {"type": "observation_list", "observations": observations.list_observations(conn, profile_id)}
+
+    if msg_type == "resolve_observation":
+        observation_id = message.get("observation_id")
+        resolution = message.get("resolution")
+        if not observation_id or not resolution:
+            return {"type": "error", "message": "resolve_observation needs observation_id and resolution"}
+        return observations.resolve_observation(conn, profile_id, observation_id, resolution, db.now_ms())
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}

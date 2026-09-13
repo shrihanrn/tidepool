@@ -110,7 +110,13 @@ CREATE TABLE IF NOT EXISTS profiles (
     -- everyone; this makes it adaptive to how often a given user
     -- actually reorganizes) -- see rules.py's module doc for the
     -- reasoning.
-    reorder_correction_total INTEGER NOT NULL DEFAULT 0
+    reorder_correction_total INTEGER NOT NULL DEFAULT 0,
+    -- SPEC.md §8.2: declining a reopen->bookmark offer "feeds back into
+    -- the rule system so the threshold adjusts for similar future
+    -- cases." observations.py reads this to raise the reopen-count bar
+    -- for this profile specifically after repeated declines -- same
+    -- per-profile-adaptive pattern as reorder_correction_total above.
+    reopen_bookmark_decline_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS targets (
@@ -273,6 +279,7 @@ def migrate(conn: sqlite3.Connection, profile_id: str) -> None:
     _add_column_if_missing(conn, "profiles", "reorder_correction_total INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "groups", "reorder_count INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "sessions", "last_activity_at INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "profiles", "reopen_bookmark_decline_count INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "INSERT OR IGNORE INTO profiles (id, created_at) VALUES (?, ?)",
         (profile_id, now_ms()),
@@ -516,6 +523,53 @@ def increment_profile_reorder_total(conn: sqlite3.Connection, profile_id: str) -
     conn.commit()
     row = conn.execute("SELECT reorder_correction_total FROM profiles WHERE id = ?", (profile_id,)).fetchone()
     return row[0] if row else 0
+
+
+def increment_reopen_bookmark_decline_count(conn: sqlite3.Connection, profile_id: str) -> int:
+    """Returns the profile's total reopen->bookmark decline count
+    *after* incrementing -- observations.py uses this to raise the
+    reopen-count bar for future candidates, per SPEC.md §8.2's "feed it
+    back into the rule system so the threshold adjusts."
+    """
+    conn.execute(
+        "UPDATE profiles SET reopen_bookmark_decline_count = reopen_bookmark_decline_count + 1 WHERE id = ?",
+        (profile_id,),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT reopen_bookmark_decline_count FROM profiles WHERE id = ?", (profile_id,)
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def reopen_bookmark_decline_count(conn: sqlite3.Connection, profile_id: str) -> int:
+    row = conn.execute("SELECT reopen_bookmark_decline_count FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+    return row[0] if row else 0
+
+
+def set_bookmarked(conn: sqlite3.Connection, profile_id: str, target_id: str, bookmarked: bool) -> None:
+    conn.execute(
+        "UPDATE targets SET bookmarked = ? WHERE profile_id = ? AND id = ?",
+        (int(bookmarked), profile_id, target_id),
+    )
+    conn.commit()
+
+
+def visit_count(conn: sqlite3.Connection, profile_id: str, target_id: str) -> int:
+    """Total real-focus visit count, raw events plus whatever's already
+    been rolled up by rollup.py. Shared by maintenance.py and
+    observations.py -- promoted here from maintenance.py's original
+    private helper once a second module needed the same query.
+    """
+    raw = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE profile_id = ? AND target_id = ? AND kind = 'focus'",
+        (profile_id, target_id),
+    ).fetchone()[0]
+    rolled_up = conn.execute(
+        "SELECT COALESCE(SUM(visit_count), 0) FROM event_daily_rollups WHERE profile_id = ? AND target_id = ?",
+        (profile_id, target_id),
+    ).fetchone()[0]
+    return raw + rolled_up
 
 
 def list_groups(conn: sqlite3.Connection, profile_id: str) -> list[sqlite3.Row]:

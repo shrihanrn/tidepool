@@ -151,18 +151,6 @@ def _group_weights(conn: sqlite3.Connection, profile_id: str, target_id: str, no
     return dict(weights)
 
 
-def _visit_count(conn: sqlite3.Connection, profile_id: str, target_id: str) -> int:
-    raw = conn.execute(
-        "SELECT COUNT(*) FROM events WHERE profile_id = ? AND target_id = ? AND kind = 'focus'",
-        (profile_id, target_id),
-    ).fetchone()[0]
-    rolled_up = conn.execute(
-        "SELECT COALESCE(SUM(visit_count), 0) FROM event_daily_rollups WHERE profile_id = ? AND target_id = ?",
-        (profile_id, target_id),
-    ).fetchone()[0]
-    return raw + rolled_up
-
-
 def _dead_weight_entry(
     conn: sqlite3.Connection, profile_id: str, target_id: str, domain: Optional[str], now_ms: int
 ) -> Optional[dict[str, Any]]:
@@ -189,7 +177,7 @@ def _dead_weight_entry(
         "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)
     ).fetchone()[0]
     days_since = (now_ms - last_seen) / db.DAY_MS
-    visits = _visit_count(conn, profile_id, target_id)
+    visits = db.visit_count(conn, profile_id, target_id)
 
     if preference == "suggest":
         qualifies = days_since >= DEAD_WEIGHT_MIN_DAYS
@@ -334,7 +322,7 @@ def maintain_groups(
                 # per-domain closure preference (rules.py) that overrides
                 # the default visit-count heuristic either way.
                 score = scoring.target_score(conn, profile_id, target_id, now_ms)
-                visits = _visit_count(conn, profile_id, target_id)
+                visits = db.visit_count(conn, profile_id, target_id)
                 if not dry_run:
                     conn.execute(
                         "UPDATE targets SET group_id = NULL WHERE profile_id = ? AND id = ?",

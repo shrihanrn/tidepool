@@ -815,16 +815,67 @@ equivalent yet; reporting empty lists honestly rather than a plan that
 silently can't do what it implies, same "report what's real" principle
 as `rundown.py`'s `resource_cost`.
 
-Observation generation is still **not started** — that's the rest of
-step 3 in the build order above.
+**§8.2 (reopen → bookmark offer) is done — the first observation type
+built, matching SPEC.md's own explicit sequencing** ("the first
+observation type most likely to prove itself within days of install").
+`observations.py`'s `find_reopen_bookmark_candidates` requires all four
+of SPEC.md's conditions, not just a high reopen count — SPEC is
+explicit that a reopen-count-only trigger "fires constantly and wrongly
+on things like an inbox": high reopen count over a meaningful span
+(`REOPEN_COUNT_THRESHOLD`, `MIN_SPAN_MS`), low co-occurrence with the
+user's regular clusters (`LOW_COOCCURRENCE_WEIGHT_MAX`, via
+`graph.edges_for_target` — this is specifically what excludes an inbox,
+which usually sits inside a dense daily-routine cluster), irregular
+spacing between opens (`IRREGULAR_GAP_MIN_CV`, the coefficient of
+variation of inter-visit gaps — a daily habit's gaps cluster tightly,
+a "keep hunting for it" pattern doesn't), and not already
+pinned/bookmarked. Detection runs hourly (`main.py`'s new
+`_observations_loop`, alongside the existing rollup loop) and persists
+candidates to the `observations` queue, deduplicated against anything
+already pending for the same target. `request_observations`/
+`resolve_observation` are wired (new message names, not in the
+migration doc's original literal list — message shapes are explicitly
+marked OPEN there).
+
+**Correction: `targets.bookmarked` already existed in the schema** —
+earlier in this project it was described as never implemented, which
+was wrong; the column has been there from the start, just completely
+unwired until now. It's set here only by this module's own accept
+action, though — there's no real Chrome-bookmarks sync (`chrome.bookmarks`
+API integration on the extension side, mirroring `sync_groups`'s Tier 0
+bootstrap pattern) built, so it can't yet detect a page the user
+bookmarked independently in Chrome. Stated limitation, not a hidden one.
+
+**Decline feeds back into the threshold, per SPEC.md's own words**
+("this is a correction — feed it back into the rule system so the
+threshold adjusts for similar future cases") — implemented as a
+per-profile adaptive threshold (`profiles.reopen_bookmark_decline_count`,
+`DECLINE_THRESHOLD_STEP`), same "adaptive to this profile's own
+history, not one fixed number for everyone" pattern as `rules.py`'s
+reorder-freeze threshold. Accept marks `targets.bookmarked = 1` as the
+durable record; actually filing a real Chrome bookmark into the
+matching cluster's folder is extension-side execution, same
+"engine decides, client executes, nothing sends the trigger yet" gap
+as `organize_plan`.
+
+**Still not started**: §8.1 (resource cost — blocked on app-side
+sensors sending real process data, same gap as `rundown.py`'s
+`resource_cost`), §8.3 (context-split detection), §8.4 (the
+learned-about-you ledger), and the notification-delivery/rate-limiting
+layer described in §8's own intro — `notification_settings`/
+`notification_rate_limit` exist in the schema but nothing reads or
+writes them, and there's a real, unsolved architecture gap underneath
+that: bridge 2's server only ever responds to a request on the same
+connection — there's no mechanism yet for the engine to *push* an
+unprompted message to a connected client, which real notification
+delivery would need.
 
 ### Next steps (engine track), in order
 
-1. **Observations (§8)** — not started. The reopen→bookmark offer,
-   resource-cost reporting (needed for `rundown.py`'s `resource_cost` to
-   stop being `[]`), context-split detection. Some of this will
-   eventually want data from the app-side sensors (once built), but
-   nothing here is blocked on them yet.
+1. **The rest of observations (§8)** — §8.1 resource cost, §8.3
+   context-split detection, §8.4 the learned-about-you ledger, and the
+   notification-delivery layer (including the bridge-2 server-push gap
+   noted above). §8.2 (reopen→bookmark) is done; see above.
 2. **Deep clean mode** — recorded decision (see above), zero
    implementation, deliberately deferred until basic organize
    (`request_organize`/`request_rundown`, both now wired) is fully
