@@ -106,6 +106,28 @@ def test_a_typical_lightly_used_tab_flags_within_a_week_not_three(conn):
     assert result["dead_weight"][0]["target_id"] == a
 
 
+def test_a_recurring_errand_tab_flags_within_two_weeks_not_eighteen_days(conn):
+    """Regression guard for the second time-to-first-result retuning: a
+    standalone tab used in a short burst on consecutive days (e.g. a
+    grocery order placed two days in a row, then not touched again for
+    weeks) used to take ~18 days to cross DEAD_WEIGHT_SCORE_THRESHOLD=1.5.
+    Raised to 2.25 specifically to bring this pattern to ~14 days."""
+    a = _target(conn, "hash-a")
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=90_000)
+    insert_event(conn, "test-profile", a, "focus", ts=2000, duration_ms=90_000)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (2000, a))
+
+    # Not yet flagged partway through the old ~18-day window.
+    still_quiet = 2000 + int(12 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=still_quiet)
+    assert result["dead_weight"] == []
+
+    now = 2000 + int(15 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+    assert len(result["dead_weight"]) == 1
+    assert result["dead_weight"][0]["target_id"] == a
+
+
 def test_heavily_used_tab_gets_a_longer_grace_period_before_dead_weight(conn):
     """A tab with a long track record of real visits shouldn't be flagged
     dead-weight the moment it goes quiet for the normal 14 days -- it's

@@ -68,14 +68,21 @@ RELOCATION_WEIGHT_THRESHOLD = 2.0
 # the actual bottleneck, not the day count. (A target with zero
 # recorded events scores exactly 0 and was never affected by this --
 # only real, visited-at-least-once tabs were stuck waiting on decay.)
-# Raising the threshold to 1.5 brings that down to ~5-10 days for
-# typical light usage, with longer single engagements still
-# proportionally taking longer (a genuine 5-minute session takes ~13.5
-# days) -- not a flat override, just a less punishing bar. Both this
-# and DEAD_WEIGHT_MIN_DAYS had to move together; changing one without
-# the other wouldn't have delivered faster real-world results.
+# Raising the threshold brings that down substantially for typical
+# light usage, with longer single engagements still proportionally
+# taking longer -- not a flat override, just a less punishing bar. Both
+# this and DEAD_WEIGHT_MIN_DAYS had to move together; changing one
+# without the other wouldn't have delivered faster real-world results.
+# Retuned a second time (1.5 -> 2.25) against a concrete example: two
+# ~90-second visits (a recurring errand tab, like placing a grocery
+# order on consecutive days) took ~18 days to cross a 1.5 threshold --
+# too slow for "closer to two weeks." 2.25 lands that exact pattern at
+# ~14 days without disturbing the DEAD_WEIGHT_MIN_DAYS floor that
+# already bounds shallow single visits (a 10-second visit is gated by
+# the day floor either way, long before its score would cross either
+# threshold value).
 DEAD_WEIGHT_MIN_DAYS = 5.0
-DEAD_WEIGHT_SCORE_THRESHOLD = 1.5
+DEAD_WEIGHT_SCORE_THRESHOLD = 2.25
 # A target that's proven itself repeatedly over time deserves more
 # benefit of the doubt during a quiet stretch than one that was only
 # ever opened once or twice, so the staleness bar itself scales with

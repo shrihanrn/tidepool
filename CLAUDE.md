@@ -600,6 +600,18 @@ was already naturally excluded from clustering by lacking co-occurrence
 signal — extend `clustering.py` the same way if that turns out to matter
 for a domain that *does* co-occur with something.
 
+**Retuned `DEAD_WEIGHT_SCORE_THRESHOLD` a second time, same lever as
+the first retuning, tighter target: 1.5 → 2.25.** Walking through the
+exact standalone-tab scenario above (a recurring errand tab, e.g. two
+~90-second visits placing a grocery order on consecutive days, then
+quiet for weeks) against the first retuning's numbers showed it took
+**~18 days** to cross the bar — asked to bring that closer to two
+weeks specifically. 2.25 lands that exact pattern at ~14 days without
+moving `DEAD_WEIGHT_MIN_DAYS` (still 5) or disturbing shorter/shallower
+visits, which were already gated by the day floor rather than the
+score threshold. Verified in
+`test_a_recurring_errand_tab_flags_within_two_weeks_not_eighteen_days`.
+
 **`QUICK_LOOKUP_SCORE_THRESHOLD` was caught and fixed during testing, not
 after**: an initial value of 0.5 was structurally unreachable, since the
 extension's own `MIN_FOCUS_DURATION_MS` floor (750ms) means no real event
