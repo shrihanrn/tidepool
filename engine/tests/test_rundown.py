@@ -196,3 +196,16 @@ def test_rundown_includes_dead_groups_and_dead_tabs(conn):
 
     assert any(g["group_id"] == dead_group for g in rundown["dead_groups"])
     assert any(t["target_id"] == a for t in rundown["dead_tabs"])
+
+
+def test_rundown_includes_quit_candidates(conn):
+    from tidepool_engine.maintenance import QUIT_CANDIDATE_MIN_IDLE_MS
+
+    app = upsert_target(
+        conn, "test-profile", TargetInput(kind="app", title="Idle App", app_bundle_id="com.example.idle")
+    )
+    conn.execute("UPDATE targets SET last_seen = 0, quit_allowed = 1 WHERE id = ?", (app,))
+
+    rundown = build_rundown(conn, "test-profile", now_ms=QUIT_CANDIDATE_MIN_IDLE_MS + 10_000)
+
+    assert any(c["target_id"] == app for c in rundown["quit_candidates"])

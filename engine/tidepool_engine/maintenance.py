@@ -42,6 +42,19 @@ it goes straight to the rundown as a closure candidate instead of being
 refiled into the clustering pool -- see CLAUDE.md's quick-lookup-tab
 decision. Otherwise it's ungrouped and left for clustering to reconsider
 next run, matching "refiled from scratch" literally.
+
+**`find_quit_candidates` (SPEC.md §9.1) is the same "flag for a
+consent-gated action" shape as dead-weight, applied to `app`-kind
+targets instead of tabs.** Simpler than tab dead-weight, though: SPEC's
+own framing for apps is "quitting *idle* applications," not "apps
+you've stopped needing entirely," so this is pure idle-time against
+the allowlist, no behavioral-score requirement. The allowlist itself
+("user explicitly picks, once during setup, which applications are
+quittable") is a UI/onboarding concept that doesn't exist yet --
+`targets.quit_allowed` defaults to 0 for every app until that ships, so
+this honestly returns `[]` in practice today. Same "build the real
+mechanism, wait for its trigger" pattern as `rules.py`'s closure
+preferences before any correction ever set one.
 """
 
 from __future__ import annotations
@@ -118,6 +131,12 @@ GROUP_DEAD_MIN_DAYS = 5.0
 # engagement" -- still a starting guess, just not a dead one.
 QUICK_LOOKUP_SCORE_THRESHOLD = 2.0
 QUICK_LOOKUP_MAX_VISITS = 1
+# SPEC.md §8.1's own example ("IntelliJ idle 4h") is hours, not days --
+# apps accrue real resource cost (RAM, battery) while sitting open in a
+# way an inert browser tab mostly doesn't, so this is deliberately much
+# shorter than any of the tab-side day-scale thresholds above. Starting
+# guess, same as everything else here.
+QUIT_CANDIDATE_MIN_IDLE_MS = 2 * 60 * 60 * 1000  # 2 hours
 
 
 def _dead_weight_min_days(visits: int) -> float:
@@ -192,6 +211,27 @@ def _dead_weight_entry(
         "visits": visits,
         "explanation": scoring.explain_last_focus(conn, profile_id, target_id, now_ms),
     }
+
+
+def find_quit_candidates(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> list[dict[str, Any]]:
+    """SPEC.md §9.1 -- see the module docstring above for the reasoning.
+    Read-only, like dead-weight/quick-lookup: a closure-shaped
+    recommendation for the rundown, never something this function acts
+    on automatically -- SPEC.md's own hard requirement is that a quit
+    is always graceful and always something the client executes on
+    request, never silently.
+    """
+    rows = conn.execute(
+        "SELECT id, last_seen FROM targets WHERE profile_id = ? AND kind = 'app' AND quit_allowed = 1",
+        (profile_id,),
+    ).fetchall()
+
+    candidates = []
+    for target_id, last_seen in rows:
+        idle_ms = now_ms - last_seen
+        if idle_ms >= QUIT_CANDIDATE_MIN_IDLE_MS:
+            candidates.append({"target_id": target_id, "idle_ms": idle_ms})
+    return candidates
 
 
 def find_dead_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> list[dict[str, Any]]:

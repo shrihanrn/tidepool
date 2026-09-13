@@ -134,6 +134,21 @@ CREATE TABLE IF NOT EXISTS targets (
     bookmarked INTEGER NOT NULL DEFAULT 0,
     group_id TEXT,
     window_bounds TEXT,
+    -- SPEC.md §9.1: dock (macOS) / taskbar (Windows) reordering, only
+    -- meaningful for kind='app' targets. Mirrors groups.position/
+    -- manually_positioned's shape exactly, but lives directly on
+    -- targets rather than a separate table -- an app IS the thing
+    -- being positioned, not a container of other targets the way a
+    -- group is, so there's no separate entity here to justify its own
+    -- table. See ordering.py's compute_dock_order.
+    dock_position INTEGER NOT NULL DEFAULT 0,
+    dock_manually_positioned INTEGER NOT NULL DEFAULT 0,
+    -- SPEC.md §9.1: "quitting idle applications -- allowlisted... user
+    -- explicitly picks, once during setup, which applications are
+    -- quittable." The picker is a UI/onboarding concept that doesn't
+    -- exist yet, so this defaults to 0 (never quittable) for every app
+    -- until that ships -- see maintenance.py's find_quit_candidates.
+    quit_allowed INTEGER NOT NULL DEFAULT 0,
     first_seen INTEGER NOT NULL,
     last_seen INTEGER NOT NULL
 );
@@ -280,6 +295,9 @@ def migrate(conn: sqlite3.Connection, profile_id: str) -> None:
     _add_column_if_missing(conn, "groups", "reorder_count INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "sessions", "last_activity_at INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "profiles", "reopen_bookmark_decline_count INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "targets", "dock_position INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "targets", "dock_manually_positioned INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "targets", "quit_allowed INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "INSERT OR IGNORE INTO profiles (id, created_at) VALUES (?, ?)",
         (profile_id, now_ms()),

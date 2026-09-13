@@ -41,6 +41,25 @@ CREATE TABLE IF NOT EXISTS sessions (
     label TEXT,
     window_id TEXT
 );
+
+CREATE TABLE IF NOT EXISTS targets (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    kind TEXT NOT NULL,
+    url_hash TEXT,
+    domain TEXT,
+    app_bundle_id TEXT,
+    file_path_hash TEXT,
+    owning_app_bundle_id TEXT,
+    title TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    manually_grouped INTEGER NOT NULL DEFAULT 0,
+    bookmarked INTEGER NOT NULL DEFAULT 0,
+    group_id TEXT,
+    window_bounds TEXT,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
 """
 
 
@@ -60,9 +79,11 @@ def test_migrate_backfills_missing_columns_on_a_pre_existing_database():
     profile_columns = {row[1] for row in conn.execute("PRAGMA table_info(profiles)").fetchall()}
     group_columns = {row[1] for row in conn.execute("PRAGMA table_info(groups)").fetchall()}
     session_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    target_columns = {row[1] for row in conn.execute("PRAGMA table_info(targets)").fetchall()}
     assert "reorder_correction_total" in profile_columns
     assert "reorder_count" in group_columns
     assert "last_activity_at" in session_columns
+    assert {"dock_position", "dock_manually_positioned", "quit_allowed"} <= target_columns
 
     # Existing row survives the backfill with the column defaulted, not
     # dropped or reset.

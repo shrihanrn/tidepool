@@ -15,7 +15,7 @@ from tidepool_engine.db import (
     touch_group_last_focused,
     upsert_target,
 )
-from tidepool_engine.ordering import compute_group_order
+from tidepool_engine.ordering import compute_dock_order, compute_group_order, dock_order
 
 
 @pytest.fixture
@@ -138,3 +138,97 @@ def test_focus_event_on_ungrouped_target_does_not_error(conn):
         conn, "test-profile", {"type": "event", "kind": "focus", "target_id": target_id, "ts": 1000, "duration_ms": 1000}
     )
     assert ack["type"] == "ack"
+
+
+# --- dock ordering (§9.1) ---------------------------------------------------
+
+
+def _app(conn, bundle_id, title="App", last_seen=None):
+    target_id = upsert_target(conn, "test-profile", TargetInput(kind="app", title=title, app_bundle_id=bundle_id))
+    if last_seen is not None:
+        conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (last_seen, target_id))
+    return target_id
+
+
+def test_most_recently_used_app_goes_first(conn):
+    old = _app(conn, "com.example.old", last_seen=1000)
+    recent = _app(conn, "com.example.recent", last_seen=5000)
+
+    compute_dock_order(conn, "test-profile")
+
+    order = dock_order(conn, "test-profile")
+    assert order.index(recent) < order.index(old)
+
+
+def test_tier0_app_position_is_never_touched(conn):
+    tier0 = _app(conn, "com.example.pinned", last_seen=1000)
+    conn.execute(
+        "UPDATE targets SET dock_position = 0, dock_manually_positioned = 1 WHERE id = ?", (tier0,)
+    )
+    recent = _app(conn, "com.example.recent", last_seen=9999)
+
+    compute_dock_order(conn, "test-profile")
+
+    position = conn.execute("SELECT dock_position FROM targets WHERE id = ?", (tier0,)).fetchone()[0]
+    assert position == 0
+    order = dock_order(conn, "test-profile")
+    assert order[0] == tier0, "Tier 0 app must stay ahead of everything else, regardless of recency"
+
+
+def test_non_tier0_apps_are_packed_after_tier0_apps(conn):
+    conn.execute(
+        "UPDATE targets SET dock_position = 0, dock_manually_positioned = 1 WHERE id = ?",
+        (_app(conn, "com.example.pinned", last_seen=1000),),
+    )
+    recent = _app(conn, "com.example.recent", last_seen=5000)
+
+    compute_dock_order(conn, "test-profile")
+
+    order = dock_order(conn, "test-profile")
+    assert order[1] == recent
+
+
+def test_only_app_targets_are_ordered_not_tabs_or_files(conn):
+    app = _app(conn, "com.example.app", last_seen=1000)
+    tab = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="Tab", url_hash="hash-a"))
+
+    compute_dock_order(conn, "test-profile")
+
+    order = dock_order(conn, "test-profile")
+    assert order == [app]
+    assert tab not in order
+
+
+# --- quit candidates (§9.1) --------------------------------------------------
+
+
+def test_quit_candidate_requires_allowlisting(conn):
+    from tidepool_engine.maintenance import QUIT_CANDIDATE_MIN_IDLE_MS, find_quit_candidates
+
+    not_allowed = _app(conn, "com.example.notallowed", last_seen=0)
+    now = QUIT_CANDIDATE_MIN_IDLE_MS + 10_000
+
+    candidates = find_quit_candidates(conn, "test-profile", now_ms=now)
+    assert all(c["target_id"] != not_allowed for c in candidates)
+
+
+def test_allowlisted_idle_app_is_a_quit_candidate(conn):
+    from tidepool_engine.maintenance import QUIT_CANDIDATE_MIN_IDLE_MS, find_quit_candidates
+
+    allowed = _app(conn, "com.example.allowed", last_seen=0)
+    conn.execute("UPDATE targets SET quit_allowed = 1 WHERE id = ?", (allowed,))
+    now = QUIT_CANDIDATE_MIN_IDLE_MS + 10_000
+
+    candidates = find_quit_candidates(conn, "test-profile", now_ms=now)
+    assert len(candidates) == 1
+    assert candidates[0]["target_id"] == allowed
+
+
+def test_allowlisted_but_recently_used_app_is_not_a_quit_candidate(conn):
+    from tidepool_engine.maintenance import find_quit_candidates
+
+    allowed = _app(conn, "com.example.allowed", last_seen=900)
+    conn.execute("UPDATE targets SET quit_allowed = 1 WHERE id = ?", (allowed,))
+
+    candidates = find_quit_candidates(conn, "test-profile", now_ms=1000)
+    assert candidates == []

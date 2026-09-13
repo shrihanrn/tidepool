@@ -1009,6 +1009,33 @@ matching cluster's folder is extension-side execution, same
 "engine decides, client executes, nothing sends the trigger yet" gap
 as `organize_plan`.
 
+**`dock_order` and quit-candidate identification (SPEC.md §9.1) are
+done — the first engine-track work this project has built specifically
+to unblock the sensor cofounders' next tasks, not just our own.**
+`ordering.py`'s `compute_dock_order`/`dock_order` mirror
+`compute_group_order` exactly (Tier 0 apps — `dock_manually_positioned`
+— keep their position and sit ahead of everything else as a block; the
+rest are recency-ranked and packed in after), with one real
+simplification: an app IS the target being positioned, not a container
+of other targets the way a group is, so `targets.last_seen` (already
+maintained by every `upsert_target` call) is a direct recency signal on
+its own — no `last_focused_at`-style derived tracking column was
+needed the way group ordering required one. `dock_order` now rides
+along in `organize_plan`'s response, a field the bridge-2 protocol
+sketch anticipated early on but never implemented.
+`maintenance.find_quit_candidates` is simpler than tab dead-weight on
+purpose: SPEC's own framing for apps is "quitting *idle* applications,"
+not "apps you've stopped needing entirely," so it's pure idle-time
+(`QUIT_CANDIDATE_MIN_IDLE_MS`, 2 hours — SPEC's own example is "idle
+4h," hours not days, since a running app costs real RAM/battery in a
+way an inert tab mostly doesn't) against `targets.quit_allowed`, now
+surfaced in `rundown.py`'s response. Both new `targets` columns
+(`dock_position`/`dock_manually_positioned`/`quit_allowed`) default to
+0 for every existing app — `quit_allowed` in particular means
+`find_quit_candidates` honestly returns `[]` in practice today, since
+the allowlist picker is UI/onboarding work that doesn't exist yet.
+9 new tests (155 total, all passing).
+
 **Still not started**: §8.1 (resource cost — blocked on app-side
 sensors sending real process data, same gap as `rundown.py`'s
 `resource_cost`), §8.3 (context-split detection), §8.4 (the
@@ -1023,46 +1050,37 @@ delivery would need.
 
 ### Next steps (engine track), in order
 
-Reordered against the previous version of this list: `dock_order`/
-quit-candidate work moved to the top because it now unblocks Saarang's
-and Mukil's next tasks (taskbar/Dock reordering, allowlisted quit
-execution — see "Remaining v1 work division" above), not just our own.
+`dock_order`/quit-candidate work (previously top of this list) is done
+— see above.
 
-1. **`dock_order` + quit-candidate identification** — new, not
-   previously listed. Recency-based ordering for `app`-kind targets
-   (same spirit as `ordering.py`'s group ordering) plus an idle/
-   allowlisted/low-scoring-app check (same shape as `maintenance.py`'s
-   dead-weight detection). Sensor cofounders can build the OS-mechanical
-   reordering/quit capability without this, but it stays synthetic
-   until this lands.
-2. **§8.4 the learned-about-you ledger** — no blockers. SPEC.md calls
+1. **§8.4 the learned-about-you ledger** — no blockers. SPEC.md calls
    it "the single most persuasive artifact in the product"; mostly a
    read/aggregation job over rule/correction state already built
    (`rules.py`'s domain rules and closure preferences, Tier 0 flags).
-3. **§8.3 context-split detection** — no blockers, reuses
+2. **§8.3 context-split detection** — no blockers, reuses
    `clustering.py`'s connected-components approach (finding two dense,
    near-disconnected clusters instead of merging small ones).
-4. **Deep clean mode** — recorded decision (see above), zero
+3. **Deep clean mode** — recorded decision (see above), zero
    implementation. No longer blocked (`request_organize`/
    `request_rundown` are both stable now, which was the explicit gate)
-   but lower urgency than 2-3 above.
-5. **Notification delivery** — bigger and riskier than the above: a
+   but lower urgency than 1-2 above.
+4. **Notification delivery** — bigger and riskier than the above: a
    real, unsolved architecture gap underneath it (bridge 2's server
    only ever responds to a request on the same connection; no
    mechanism yet for the engine to push an unprompted message to a
    connected client).
-6. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
+5. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
    neither sensor sends real memory/CPU data, and that capability isn't
    in either cofounder's current task list. Parked until that changes.
-7. **Decide the empty-group question above** before the extension is
+6. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
-8. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+7. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
    for v1 per SPEC.md, both blocked on accessibility-API work in the
    app-side sensors (not the engine track itself) that doesn't exist
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-9. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+8. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity
    entry above). Title/domain matching is a deliberate interim stand-in,

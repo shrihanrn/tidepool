@@ -1,4 +1,8 @@
-"""SPEC.md §5.6: group ordering, learned rather than manually dragged.
+"""Recency-based positioning, learned rather than manually dragged --
+two applications of the same idea: SPEC.md §5.6 (browser tab groups)
+and §9.1 (dock/taskbar app icons, `compute_dock_order` below).
+
+## Group ordering (§5.6)
 
 - Most recently focused group -> leftmost.
 - Stable/inactive groups don't shuffle position on every run (preserves
@@ -27,6 +31,17 @@ guards against it moving backwards), so the relative order between any
 two non-Tier-0 groups whose `last_focused_at` hasn't changed since the
 last run is time-invariant -- calling this on every organize run does
 not reshuffle groups that haven't actually had new activity.
+
+## Dock/taskbar ordering (§9.1)
+
+Same algorithm, applied to `app`-kind targets instead of groups: "fully
+reversible, same decay-based sort as tab groups. Manually-positioned
+items are Tier 0 and never auto-moved." One simplification versus group
+ordering -- an app IS the target being positioned, not a container of
+other targets the way a group is, so `targets.last_seen` (already
+maintained by every `upsert_target` call) is a real, direct recency
+signal on its own; no derived `last_focused_at`-style tracking column
+was needed the way groups required one.
 """
 
 from __future__ import annotations
@@ -54,3 +69,42 @@ def compute_group_order(conn: sqlite3.Connection, profile_id: str) -> None:
         new_position = max_tier0_position + 1 + offset
         if group["position"] != new_position:
             db.update_group_position(conn, profile_id, group["id"], new_position)
+
+
+def compute_dock_order(conn: sqlite3.Connection, profile_id: str) -> None:
+    """SPEC.md §9.1 -- see the module docstring's "Dock/taskbar
+    ordering" section for the reasoning. Recomputes and persists
+    `dock_position` for every non-Tier-0 `app` target.
+    """
+    rows = conn.execute(
+        "SELECT id, dock_position, dock_manually_positioned, last_seen FROM targets "
+        "WHERE profile_id = ? AND kind = 'app'",
+        (profile_id,),
+    ).fetchall()
+
+    tier0 = [r for r in rows if r[2]]
+    rest = [r for r in rows if not r[2]]
+
+    max_tier0_position = max((r[1] for r in tier0), default=-1)
+    # last_seen descending, id as a deterministic tiebreak.
+    rest_sorted = sorted(rest, key=lambda r: (-r[3], r[0]))
+
+    for offset, row in enumerate(rest_sorted):
+        target_id, current_position = row[0], row[1]
+        new_position = max_tier0_position + 1 + offset
+        if current_position != new_position:
+            conn.execute(
+                "UPDATE targets SET dock_position = ? WHERE profile_id = ? AND id = ?",
+                (new_position, profile_id, target_id),
+            )
+    conn.commit()
+
+
+def dock_order(conn: sqlite3.Connection, profile_id: str) -> list[str]:
+    """The current computed order -- call compute_dock_order first if
+    the caller needs this to reflect the latest activity."""
+    rows = conn.execute(
+        "SELECT id FROM targets WHERE profile_id = ? AND kind = 'app' ORDER BY dock_position ASC, id ASC",
+        (profile_id,),
+    ).fetchall()
+    return [r[0] for r in rows]

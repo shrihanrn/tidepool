@@ -16,13 +16,18 @@ Order matters and is deliberate:
 2. **Clustering second** (`clustering.cluster_ungrouped_targets` +
    `apply_clusters`) -- forms new groups out of whatever is ungrouped at
    this point, including targets step 1 just refiled.
-3. **Ordering last** (`ordering.compute_group_order`) -- positions are
-   only meaningful once group membership has fully settled for this run.
+3. **Ordering last** (`ordering.compute_group_order` /
+   `compute_dock_order`) -- positions are only meaningful once
+   membership/activity has fully settled for this run.
 
-`quick_lookup` and `dead_weight` are consent-gated closure
-recommendations (SPEC.md §5.4: "goes to the rundown, needs consent"),
+`quick_lookup`, `dead_weight`, and `quit_candidates` are consent-gated
+closure recommendations (SPEC.md §5.4/§9.1: both say "needs consent"),
 not organize actions -- this plan does not include or act on them.
-`request_rundown` (not wired yet) is what will surface those.
+`rundown.py` is what surfaces those.
+
+`dock_order` (SPEC.md §9.1) rides along in this same response --
+`migration-python-engine.md`'s original bridge-2 sketch already
+anticipated this field on `organize_plan`, just never implemented it.
 """
 
 from __future__ import annotations
@@ -71,6 +76,7 @@ def build_organize_plan(conn: sqlite3.Connection, profile_id: str, now_ms: int) 
     clustering.apply_clusters(conn, profile_id, cluster_proposals)
 
     ordering.compute_group_order(conn, profile_id)
+    ordering.compute_dock_order(conn, profile_id)
 
     return {
         "type": "organize_plan",
@@ -80,4 +86,5 @@ def build_organize_plan(conn: sqlite3.Connection, profile_id: str, now_ms: int) 
         # that report for the current run; relocations are already
         # applied (maintain_groups is not a dry run).
         "evictions": maintenance_result["relocations"],
+        "dock_order": ordering.dock_order(conn, profile_id),
     }

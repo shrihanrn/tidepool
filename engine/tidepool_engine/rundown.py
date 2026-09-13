@@ -24,6 +24,11 @@ omitting it ("do not fake per-tab memory precision"). Nothing in the
 current bridge-2 protocol carries live resource data (app-side sensors
 send historical focus/idle dwell events, not point-in-time process
 stats), so there is nothing honest to report yet.
+
+**`quit_candidates` (SPEC.md §9.1)** is `maintenance.find_quit_candidates`
+-- idle, allowlisted apps. Read-only, same as everything else here; in
+practice this returns `[]` until the allowlist picker (UI, not built)
+lets a user actually mark an app quittable.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from . import maintenance
 def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, Any]:
     maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms, dry_run=True)
     dead_groups = maintenance.find_dead_groups(conn, profile_id, now_ms)
+    quit_candidates = maintenance.find_quit_candidates(conn, profile_id, now_ms)
 
     return {
         "type": "rundown",
@@ -45,4 +51,5 @@ def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dic
         "quick_lookup": maintenance_result["quick_lookup"],
         "evictions": maintenance_result["relocations"],
         "resource_cost": [],
+        "quit_candidates": quit_candidates,
     }

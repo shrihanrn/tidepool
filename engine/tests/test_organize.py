@@ -39,6 +39,20 @@ def test_plan_has_the_expected_top_level_shape(conn):
     assert plan["type"] == "organize_plan"
     assert plan["groups"] == []
     assert plan["evictions"] == []
+    assert plan["dock_order"] == []
+
+
+def test_dock_order_reflects_recency(conn):
+    old = upsert_target(conn, "test-profile", TargetInput(kind="app", title="Old", app_bundle_id="com.example.old"))
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, old))
+    recent = upsert_target(
+        conn, "test-profile", TargetInput(kind="app", title="Recent", app_bundle_id="com.example.recent")
+    )
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (5000, recent))
+
+    plan = build_organize_plan(conn, "test-profile", now_ms=5000)
+
+    assert plan["dock_order"].index(recent) < plan["dock_order"].index(old)
 
 
 def test_relocation_from_maintenance_is_applied_and_reported_as_an_eviction(conn):
