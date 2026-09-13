@@ -476,35 +476,55 @@ all** — see the design-decision entry above. Everything described in
 this section is basic-mode behavior; deep clean doesn't exist in any
 form yet.
 
-Group ordering, session detection, and observation generation are still
-**not started** — that's the rest of step 3 in the build order above.
+**Group ordering (§5.6) is also done now.** `ordering.py`'s
+`compute_group_order` ranks non-Tier-0 groups by `last_focused_at`
+descending (never-focused groups sort last, tie-broken by
+`created_at`) and packs them into position values starting right after
+the highest Tier 0 position — Tier 0 groups' own `position` is never
+touched. `db.touch_group_last_focused` (called from `bridge.py`'s
+`handle_event` on every real `focus` event whose target currently has
+a `group_id`) is what feeds it real data, with a `ts <` guard so an
+out-of-order/delayed event can never move a group's recency backwards.
+**Documented design call** (§5.6 doesn't itself resolve this): since a
+frozen Tier 0 position and a live recency ranking can conflict, Tier 0
+groups always sit ahead of every non-Tier-0 group as a block, rather
+than a recently-focused engine group ever being allowed to outrank an
+old, stale Tier 0 group visually — a simple, stated reading of "never
+auto-reordered," not a claim it's the only valid one. Revisit once
+there's real usage to judge it against. No separate shuffle-suppression
+logic was needed to satisfy "stable/inactive groups don't shuffle
+position on every run": because `last_focused_at` only ever moves
+forward, the relative order between any two groups whose
+`last_focused_at` hasn't changed since the last run is time-invariant,
+so calling `compute_group_order` on every run is naturally a no-op for
+anything that hasn't had new activity — verified explicitly in
+`engine/tests/test_ordering.py`.
+
+Session detection and observation generation are still **not
+started** — that's the rest of step 3 in the build order above.
 
 ### Next steps (engine track), in order
 
-1. **Group ordering (§5.6)** — recency-based default position, with
-   Tier 0 (`manually_positioned`)/learned-reorder overrides winning.
-   `db.py`'s `update_group_position` already has the Tier 0 protection
-   built in; nothing computes the actual ordering yet.
-2. **Wire `request_organize`** — currently a stub
+1. **Wire `request_organize`** — currently a stub
    (`{"type": "error", "message": "organize not implemented yet"}` in
    `bridge.py`). Everything it needs already exists and is tested:
    `clustering.py` for new groups, `maintenance.py` for re-examining
-   existing placements, and (once step 1 lands) `ordering.py` for
-   position. This step is specifically about calling all of them in the
-   right sequence and assembling one real `organize_plan` response.
-3. **Wire `request_rundown`** — same situation. `maintenance.py` already
+   existing placements, and `ordering.py` for position. This step is
+   specifically about calling all of them in the right sequence and
+   assembling one real `organize_plan` response.
+2. **Wire `request_rundown`** — same situation. `maintenance.py` already
    produces `dead_weight` and `quick_lookup` lists; nothing routes them
    into this response yet.
-4. **Session detection and restore (§10)** — not started, a genuinely
+3. **Session detection and restore (§10)** — not started, a genuinely
    separate build. `sessions`/`session_members` exist in the schema but
    nothing populates or reads them.
-5. **Observations (§8)** — not started. The reopen→bookmark offer,
+4. **Observations (§8)** — not started. The reopen→bookmark offer,
    resource-cost reporting, context-split detection. Some of this will
    eventually want data from the app-side sensors (once built), but
    nothing here is blocked on them yet.
-6. **Deep clean mode** — recorded decision (see above), zero
+5. **Deep clean mode** — recorded decision (see above), zero
    implementation, deliberately deferred until basic organize (steps
-   1–3 above) is fully working end-to-end.
+   1–2 above) is fully working end-to-end.
 
 Two things adjacent to this track but NOT in it, worth knowing about so
 they aren't mistaken for done: nothing in the extension yet executes an

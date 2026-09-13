@@ -121,6 +121,16 @@ def handle_event(conn: sqlite3.Connection, profile_id: str, message: dict[str, A
         reinforcement = scoring.reinforcement_increment(duration_ms or 0)
         graph.record_transition(conn, profile_id, resolved_target_id, ts, event_id, reinforcement)
 
+        # SPEC.md §5.6: group ordering reads last_focused_at to rank
+        # groups by recency. Only relevant if this target is currently
+        # homed in a group -- an ungrouped target's focus doesn't affect
+        # ordering.
+        group_row = conn.execute(
+            "SELECT group_id FROM targets WHERE profile_id = ? AND id = ?", (profile_id, resolved_target_id)
+        ).fetchone()
+        if group_row and group_row[0]:
+            db.touch_group_last_focused(conn, profile_id, group_row[0], ts)
+
     return {"type": "ack", "target_id": resolved_target_id}
 
 

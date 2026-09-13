@@ -423,6 +423,22 @@ def update_group_color(
     conn.commit()
 
 
+def touch_group_last_focused(conn: sqlite3.Connection, profile_id: str, group_id: str, ts: int) -> None:
+    """Bumps last_focused_at forward on a real focus event against one of
+    the group's targets -- ordering.py's recency ranking (SPEC.md §5.6)
+    reads this. The `ts <` guard means an event that arrives out of order
+    (e.g. a delayed/retried send) can never move the timestamp backwards.
+    """
+    conn.execute(
+        """
+        UPDATE groups SET last_focused_at = ?
+        WHERE profile_id = ? AND id = ? AND (last_focused_at IS NULL OR last_focused_at < ?)
+        """,
+        (ts, profile_id, group_id, ts),
+    )
+    conn.commit()
+
+
 def list_groups(conn: sqlite3.Connection, profile_id: str) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
