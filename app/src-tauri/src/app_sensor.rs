@@ -32,8 +32,13 @@ use std::cell::RefCell;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::RegisterSuspendResumeNotification;
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -41,11 +46,13 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
-    SetTimer, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW,
+    GetWindowTextW, GetWindowThreadProcessId, RegisterClassW, SetTimer, TranslateMessage, CHILDID_SELF,
+    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE, MSG, OBJID_WINDOW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WINEVENT_OUTOFCONTEXT,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 // Must match tidepool_engine.bridge.HOST/PORT exactly -- same duplication
 // native_host.rs already carries, for the same reason (no shared config
@@ -74,6 +81,21 @@ const IDLE_THRESHOLD_MS: u32 = 3 * 60 * 1000;
 // (see "Tab-like signal from title changes" below). Lowercase, matched
 // against the process exe's file name only.
 const BROWSER_EXE_NAMES: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe"];
+
+// How long to keep retrying for a UWP app's real hosted window to appear
+// under the frame host before giving up (see `resolve_hosted_pid`).
+// Raised from an initial 10x30ms (300ms) guess after live testing showed
+// that wasn't nearly enough for a genuinely cold-launched app (package
+// activation, first JIT, etc.) -- a real Calculator cold start was still
+// unresolved past 300ms. There is no OS signal to wait on instead (no
+// further foreground event arrives once the child appears if the
+// top-level frame hwnd never changed), so this only has "poll for
+// longer" as a lever. 2s is a generous starting budget given this path
+// only blocks the calling thread on a rare cold-launch, not on every
+// foreground change -- tune down if real usage shows it's overkill, up
+// if a slower machine still misses it.
+const HOSTED_CHILD_RETRY_ATTEMPTS: u32 = 40;
+const HOSTED_CHILD_RETRY_INTERVAL_MS: u64 = 50;
 
 struct EngineClient {
     reader: BufReader<TcpStream>,
@@ -262,12 +284,33 @@ unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// direct child of the frame window, owned by a different (the real)
 /// process -- this finds that child's pid, so the caller can resolve
 /// identity against the real app instead of the shared host.
+///
+/// Retries for up to `HOSTED_CHILD_RETRY_ATTEMPTS` x
+/// `HOSTED_CHILD_RETRY_INTERVAL_MS` before giving up: right after a UWP
+/// app launches, the frame host can receive foreground focus a moment
+/// before its real child window actually exists, and without this a
+/// one-shot check would misattribute that whole session to the shared
+/// frame-host identity instead of just its opening sliver (previously
+/// observed live: a ~20s Calculator session logged entirely under
+/// `ApplicationFrameHost.exe` because the child never showed up in a
+/// single `EnumChildWindows` pass). This blocks the calling thread
+/// briefly (worst case ~`HOSTED_CHILD_RETRY_ATTEMPTS *
+/// HOSTED_CHILD_RETRY_INTERVAL_MS`), but only on this rare cold-launch
+/// path, not on every foreground change.
 fn resolve_hosted_pid(hwnd: HWND, frame_pid: u32) -> Option<u32> {
-    let mut search = ChildProcessSearch { frame_pid, found_pid: None };
-    unsafe {
-        let _ = EnumChildWindows(Some(hwnd), Some(enum_child_proc), LPARAM(&mut search as *mut _ as isize));
+    for attempt in 0..HOSTED_CHILD_RETRY_ATTEMPTS {
+        let mut search = ChildProcessSearch { frame_pid, found_pid: None };
+        unsafe {
+            let _ = EnumChildWindows(Some(hwnd), Some(enum_child_proc), LPARAM(&mut search as *mut _ as isize));
+        }
+        if search.found_pid.is_some() {
+            return search.found_pid;
+        }
+        if attempt + 1 < HOSTED_CHILD_RETRY_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(HOSTED_CHILD_RETRY_INTERVAL_MS));
+        }
     }
-    search.found_pid
+    None
 }
 
 /// The process behind the OS-level foreground window right now, and its
@@ -353,6 +396,12 @@ struct SensorState {
     current_app: Option<AppIdentity>,
     focus_started_at: Option<i64>,
     idle: bool,
+    // Set by a real suspend/lock notification (see `enter_locked_or_suspended`),
+    // distinct from plain no-input `idle` so the periodic no-input idle
+    // check in `timer_proc` can't mistake "screen is locked but idle_ms
+    // happens to be low" for "user is back" -- only the matching
+    // resume/unlock notification clears this.
+    locked_or_suspended: bool,
 }
 
 thread_local! {
@@ -361,6 +410,7 @@ thread_local! {
         current_app: None,
         focus_started_at: None,
         idle: false,
+        locked_or_suspended: false,
     });
 }
 
@@ -378,6 +428,62 @@ fn flush_and_switch(state: &mut SensorState, new_app: Option<AppIdentity>, now: 
     }
     state.current_app = new_app;
     state.focus_started_at = Some(now);
+}
+
+/// Flushes the current app's dwell time up to `boundary_ts` (if it
+/// clears the noise floor) and transitions into the "not attributing
+/// focus" state. Shared by two callers with different ideas of when the
+/// boundary actually was: the no-input idle timer (`timer_proc`), which
+/// backdates it to the moment input actually stopped, and
+/// `enter_locked_or_suspended`, where the notification itself arrives
+/// exactly when the boundary happened -- no backdating needed.
+fn flush_to_idle(state: &mut SensorState, boundary_ts: i64) {
+    if let (Some(app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
+        let duration = boundary_ts - started;
+        if duration >= MIN_FOCUS_DURATION_MS {
+            send_event(&mut state.client, "focus", &app, started, Some(duration));
+        }
+        send_event(&mut state.client, "idle", &app, boundary_ts, None);
+    }
+    state.idle = true;
+    state.focus_started_at = None;
+}
+
+/// Leaves the "not attributing focus" state and starts a fresh focus
+/// period against whatever's actually foreground right now. Shared by
+/// the no-input idle timer's resume branch and by
+/// `exit_locked_or_suspended`.
+fn resume_from_idle(state: &mut SensorState, now: i64) {
+    state.idle = false;
+    let now_foreground = foreground_app();
+    flush_and_switch(state, now_foreground, now);
+}
+
+/// System suspend or session lock: closes out whatever was being
+/// attended to right now -- unlike the no-input idle timer, the
+/// notification tells us exactly when this happened, no need to infer
+/// it after the fact -- and suppresses foreground/title churn (via the
+/// existing `state.idle` check in `win_event_proc`) until the matching
+/// resume/unlock arrives. Also sets `locked_or_suspended`, since a plain
+/// `idle` flag alone would leave `timer_proc`'s own no-input check free
+/// to "resume" us the moment idle_ms happens to dip below threshold --
+/// which can happen while still genuinely locked/asleep.
+fn enter_locked_or_suspended(state: &mut SensorState, now: i64) {
+    flush_to_idle(state, now);
+    state.locked_or_suspended = true;
+}
+
+/// System resume or session unlock. Guarded on `locked_or_suspended`
+/// actually being set, so a stray resume/unlock notification with no
+/// matching suspend/lock (or one that arrives after the no-input idle
+/// timer already independently handled the same gap) doesn't spuriously
+/// reset `focus_started_at`.
+fn exit_locked_or_suspended(state: &mut SensorState, now: i64) {
+    if !state.locked_or_suspended {
+        return;
+    }
+    state.locked_or_suspended = false;
+    resume_from_idle(state, now);
 }
 
 /// Tab-like signal from title changes: real per-tab tracking needs the
@@ -478,35 +584,119 @@ unsafe extern "system" fn win_event_proc(
 unsafe extern "system" fn timer_proc(_hwnd: HWND, _msg: u32, _id_event: usize, _dwtime: u32) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
+        if state.locked_or_suspended {
+            // The system is asleep or the session is locked -- GetLastInputInfo
+            // is meaningless in that state (no real input is possible),
+            // and only the matching resume/unlock notification
+            // (`exit_locked_or_suspended`) is allowed to clear this.
+            return;
+        }
+
         let now = now_ms();
         let idle_ms = idle_duration_ms();
         let currently_idle = idle_ms >= IDLE_THRESHOLD_MS;
 
         if currently_idle && !state.idle {
-            // Just crossed into idle: close out whatever was being
-            // attended to, using the moment input actually stopped (not
-            // "now") as the boundary, so the logged dwell time excludes
-            // the idle gap itself.
-            if let (Some(app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
-                let idle_since = now - idle_ms as i64;
-                let duration = idle_since - started;
-                if duration >= MIN_FOCUS_DURATION_MS {
-                    send_event(&mut state.client, "focus", &app, started, Some(duration));
-                }
-                send_event(&mut state.client, "idle", &app, idle_since, None);
-            }
-            state.idle = true;
-            state.focus_started_at = None;
+            // Just crossed into idle: back-date the boundary to the
+            // moment input actually stopped (not "now"), so the logged
+            // dwell time excludes the idle gap itself.
+            let idle_since = now - idle_ms as i64;
+            flush_to_idle(&mut state, idle_since);
         } else if !currently_idle && state.idle {
-            // Coming back from idle: whatever's foreground now starts a
-            // fresh focus period. Foreground-change events were ignored
-            // for the whole idle stretch (see win_event_proc), so this is
-            // also the point where current_app is re-synced to reality.
-            state.idle = false;
-            let now_foreground = foreground_app();
-            flush_and_switch(&mut state, now_foreground, now);
+            // Coming back from idle: foreground-change events were
+            // ignored for the whole idle stretch (see win_event_proc),
+            // so this is also the point where current_app is re-synced
+            // to reality.
+            resume_from_idle(&mut state, now);
         }
     });
+}
+
+/// A hidden, message-only window (`HWND_MESSAGE` parent, never shown) --
+/// its sole purpose is to receive `WM_POWERBROADCAST` (system
+/// suspend/resume) and `WM_WTSSESSION_CHANGE` (session lock/unlock).
+/// Both are only ever delivered to a real window's message queue, unlike
+/// every other signal in this file, which rides `SetWinEventHook`
+/// (no window needed) or a windowless `SetTimer`. Runs on the same
+/// thread as `spawn()`'s message loop, which already dispatches to it
+/// via the standard `DispatchMessageW` -> window-procedure path -- no
+/// separate pump needed.
+fn create_notification_window() -> Option<HWND> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None).ok()?;
+        let mut class_name: Vec<u16> = "TidepoolSensorNotificationWindow\0".encode_utf16().collect();
+        let class_name_ptr = PCWSTR(class_name.as_mut_ptr());
+
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(notification_wndproc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name_ptr,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return None;
+        }
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name_ptr,
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .ok()?;
+
+        // Best effort past this point: if either registration fails, the
+        // window still exists and harmlessly receives nothing useful --
+        // worse than working, but never worse than not having this fix
+        // at all (falls back to the old no-input-only idle detection).
+        let _ = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+        Some(hwnd)
+    }
+}
+
+/// Window procedure for `create_notification_window`'s hidden window.
+/// Handles exactly the two messages it exists for and defers everything
+/// else to `DefWindowProcW`.
+unsafe extern "system" fn notification_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_POWERBROADCAST => {
+            match wparam.0 as u32 {
+                PBT_APMSUSPEND => STATE.with(|state| enter_locked_or_suspended(&mut state.borrow_mut(), now_ms())),
+                // Both resume variants are treated the same: if
+                // PBT_APMRESUMEAUTOMATIC fires before the user is really
+                // present (e.g. a scheduled wake), the no-input idle
+                // timer will simply re-flush it back to idle moments
+                // later -- a small, harmless imprecision rather than a
+                // reason to special-case it.
+                PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
+                    STATE.with(|state| exit_locked_or_suspended(&mut state.borrow_mut(), now_ms()))
+                }
+                _ => {}
+            }
+            // Standard acknowledgement for WM_POWERBROADCAST: TRUE grants
+            // permission for the suspend to proceed. We never veto it.
+            LRESULT(1)
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wparam.0 as u32 {
+                WTS_SESSION_LOCK => STATE.with(|state| enter_locked_or_suspended(&mut state.borrow_mut(), now_ms())),
+                WTS_SESSION_UNLOCK => STATE.with(|state| exit_locked_or_suspended(&mut state.borrow_mut(), now_ms())),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 /// Spawns the focus/idle sensor as a background thread running its own
@@ -557,6 +747,18 @@ pub fn spawn() {
         if name_change_hook.is_invalid() {
             eprintln!(
                 "tidepool: app sensor failed to install the title-change hook; browser tab-switch signal disabled"
+            );
+        }
+
+        // Feeds enter_locked_or_suspended/exit_locked_or_suspended (see
+        // there). Best effort, same as name_change_hook above: without
+        // it, sleep/lock transitions just fall back to being inferred
+        // (slowly, and sometimes wrongly) from the no-input idle timer
+        // alone, same as before this existed.
+        if create_notification_window().is_none() {
+            eprintln!(
+                "tidepool: app sensor failed to create its notification window; \
+                 sleep/lock transitions won't be detected directly"
             );
         }
 

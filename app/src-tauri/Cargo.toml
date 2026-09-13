@@ -49,6 +49,14 @@ windows = { version = "0.61", features = [
     # GetApplicationUserModelId, for telling apart UWP apps hosted inside
     # the shared ApplicationFrameHost.exe process (see app_sensor.rs).
     "Win32_Storage_Packaging_Appx",
+    # A hidden message-only window plus RegisterSuspendResumeNotification/
+    # WTSRegisterSessionNotification, so sleep and session lock/unlock are
+    # real, immediate transitions instead of being inferred (slowly, and
+    # sometimes wrongly) from the no-input idle timer alone.
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
 ] }
 
 

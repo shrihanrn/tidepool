@@ -887,7 +887,9 @@ pattern for tabs exactly); after 3 minutes with no input it flushes the
 current app and sends an `idle` event, then starts a fresh focus period
 whenever input resumes. Both thresholds (idle poll interval, idle
 threshold) are untuned starting points, same spirit as `background.js`'s
-`MIN_FOCUS_DURATION_MS`.
+`MIN_FOCUS_DURATION_MS`. Sleep and session lock/unlock are handled as
+their own, more immediate transitions on top of this no-input timer —
+see "Sleep and lock are real transitions, not an idle-timer guess" below.
 
 It contains its own small `EngineClient` (TCP, newline-delimited JSON,
 one request per response) — a deliberate duplicate of the one in
@@ -923,16 +925,58 @@ Verified live: Calculator now logs as
 `aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App` and Settings as
 `aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel`
 — genuinely distinct identities where both used to collapse into
-`ApplicationFrameHost.exe`. **Known caveat, not yet mitigated**: right
-after a UWP app launches, there's a brief window where the frame host
-already has foreground focus but the real hosted child window doesn't
-exist yet — `resolve_hosted_pid` finds nothing to swap in, so that
-sliver of time still logs under the shared `ApplicationFrameHost.exe`
-identity before the next foreground event (once the child appears)
-corrects it. Observed directly in testing (a first ~20s Calculator
-event under the frame host's identity, then a follow-up event under the
-correct AUMID) — harmless for steady-state usage, but worth knowing if
-early UWP-launch data looks misattributed.
+`ApplicationFrameHost.exe`.
+
+**Cold-launch race, mitigated with a retry, not eliminated.** Right after
+a UWP app launches, there's a brief window where the frame host already
+has foreground focus but the real hosted child window doesn't exist yet
+— a one-shot `EnumChildWindows` check would find nothing to swap in, so
+that sliver of time would log under the shared `ApplicationFrameHost.exe`
+identity, with no later correction (there's no further foreground event
+to trigger a re-check if the top-level frame hwnd never actually
+changes). `resolve_hosted_pid` handles this by retrying
+`HOSTED_CHILD_RETRY_ATTEMPTS × HOSTED_CHILD_RETRY_INTERVAL_MS` (currently
+40×50ms, 2s total) before giving up — raised from an initial 300ms guess
+after live testing showed that wasn't nearly enough for a genuinely cold
+Calculator launch (package activation, first JIT), which still resolved
+to the frame host's identity past 300ms. With the 2s budget, the same
+cold-launch scenario resolved correctly to the real AUMID on the very
+first switch. This blocks the sensor thread for that long only on this
+rare cold-launch path, never on a normal foreground change — still a
+retry budget, not a guarantee, so tune further if a slower machine still
+misses it.
+
+**Sleep and lock are real transitions, not an idle-timer guess.** Before
+this, the sensor had no idea a suspend or a session lock (Win+L) had
+happened — it just kept counting whatever was focused as still being
+focused, relying on the no-input idle timer to eventually notice (up to
+3 minutes late for a lock, and potentially much worse for a real
+suspend/resume, where the whole asleep duration could log as one bogus
+dwell block against whatever app happened to be open when the lid
+closed). Fixed with a hidden, message-only window
+(`create_notification_window` in `app_sensor.rs` — `HWND_MESSAGE`
+parent, never shown, running on the same thread as everything else in
+this file) registered for `WM_POWERBROADCAST`
+(`RegisterSuspendResumeNotification`) and `WM_WTSSESSION_CHANGE`
+(`WTSRegisterSessionNotification`) — the two Windows notifications that
+are only ever delivered to a real window's message queue, unlike every
+other signal in this file (`SetWinEventHook` and `SetTimer` both need no
+window). `enter_locked_or_suspended`/`exit_locked_or_suspended` treat a
+suspend or lock exactly like the existing no-input idle transition
+(flush the current dwell, mark idle, then re-sync to whatever's
+foreground on resume/unlock) but at the exact moment the OS reports it,
+not after a timeout infers it. A separate `locked_or_suspended` flag
+(distinct from plain `idle`) stops the no-input timer from fighting with
+this — without it, `timer_proc`'s own idle check could see a low
+`idle_ms` while still genuinely locked/asleep and think the user was
+back; only the matching resume/unlock notification is allowed to clear
+it.
+
+Verified live: locking the screen produced an immediate `idle` event
+(not a several-minutes-late one), and unlocking correctly resumed
+tracking — confirmed across a real lock/unlock cycle followed by normal
+app switching (VS Code → Tidepool → Chrome), each producing correctly
+attributed dwell time with no stuck-idle state.
 
 **Tab-like signal from title changes, without the extension.** Real
 per-tab tracking (URL, distinct target identity, per SPEC.md §4.1) needs
