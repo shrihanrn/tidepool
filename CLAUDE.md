@@ -39,10 +39,12 @@ Three people, three independent tracks, split specifically so nobody
 blocks anybody else:
 
 - **The engine (Python, `engine/tidepool_engine/`)** — the founder plus
-  Claude. Everything under "Engine proper" in the build order below.
-  This is the track with the most done so far; see Current status and
-  "Next steps (engine track)" at the end of that section for exactly
-  where to pick up.
+  Claude. Everything under "Engine proper" in the build order below,
+  plus content-based grouping (title/domain similarity feeding the
+  co-occurrence graph as another edge-weight source — see the design
+  decision below). This is the track with the most done so far; see
+  Current status and "Next steps (engine track)" at the end of that
+  section for exactly where to pick up.
 - **Windows app-side sensor (`app/src-tauri/src/app_sensor.rs`)** — one
   cofounder, on a real Windows machine. Done, verified end-to-end — see
   "The Windows app sensor" below.
@@ -287,15 +289,50 @@ when the corresponding code actually gets written. Two are now done:
   renaming the old), not a hidden one. **Verified against real data**:
   captured a real user's 7 actual Chrome tab groups and every member tab
   correctly on the first live attempt — see Current status.
-- **Content signal is a gap-filler, never an override — done.**
-  `rules.apply_domain_rule_if_gap` only returns a suggestion if the
+- **Content signal is a gap-filler, never an override — done for the
+  domain-rule case (`rules.apply_domain_rule_if_gap`); a second,
+  complementary content mechanism is a recorded decision, not built
+  yet.** `apply_domain_rule_if_gap` only returns a suggestion if the
   target has zero co-occurrence edges; the moment real behavioral signal
   exists, it's never consulted. This is a deliberate reading *against*
   `SPEC.md` §5.1's literal tier-authority ordering (which states Tier 1
   outranks Tier 2 unconditionally) — decided explicitly to preserve the
   "behavior beats content" positioning that's the actual point of the
-  product. If this ever needs revisiting, that's the tension to
-  re-examine.
+  product, and this specific mechanism (existing domain rules from
+  corrections) is unaffected by the entry below.
+- **Content similarity as another source of graph edge weight — decided,
+  not built.** A real, motivating gap in pure behavioral clustering:
+  `SWITCH_WINDOW_MS` (5 minutes) means two tabs about the same thing,
+  visited more than 5 minutes apart (e.g. three articles on one topic
+  read across a day, with lunch or a meeting between them), never
+  co-occur no matter how related they actually are — behavior
+  structurally can't catch this. Rather than a second, competing
+  clustering system, content similarity between two targets' title/domain
+  (page-content analysis is explicitly future scope — see below) adds
+  weight to their edge in the *same* `edges` table `clustering.py`
+  already reads, alongside whatever behavioral weight already exists. A
+  weak content match doesn't single-handedly reach the clustering
+  threshold; a strong one can, and it naturally combines with any
+  existing behavioral weight rather than competing with or overriding
+  it — keeping "behavior beats content" true in spirit (content alone
+  rarely wins on its own) while closing the real gap above. Unlike a
+  behavioral edge, a content-derived contribution shouldn't decay the
+  way `reinforce_edge` does — two pages being about the same topic isn't
+  a fact that weakens with elapsed time — so this needs to be computed
+  at query time (like `scoring.decay_factor`) or stored as a distinct,
+  non-decaying contribution, not run through `graph.reinforce_edge`
+  as-is. **Page-content analysis (not just title/domain) is explicit,
+  larger future scope**, deliberately out of this decision's immediate
+  build: it requires a new extension capability to extract and send page
+  text over bridge 1/2 (nothing like this exists today), a real
+  similarity/embedding mechanism (either an external API call, which
+  breaks the "entirely local" positioning used elsewhere in this engine
+  including the deliberate no-LLM cluster-naming choice, or a local
+  embedding model bundled into the Python package, which today has zero
+  runtime dependencies by design), and materially more sensitive stored
+  data than a title ever carries. Owned by the founder/engine track, not
+  handed to a sensor cofounder — it's OS-agnostic engine+extension work,
+  not something that needs Mac or Windows specifically.
 - **Corrections become durable rules — done, on the engine side.**
   `rules.record_correction` handles three actions: `moved_tab` (sets
   `group_id`/`manually_grouped` on the target directly, and — since a
@@ -715,19 +752,24 @@ started** — that's the rest of step 3 in the build order above.
 
 ### Next steps (engine track), in order
 
-1. **Session detection and restore (§10)** — not started, a genuinely
+1. **Content similarity feeding the co-occurrence graph** — recorded
+   decision above (title/domain similarity as a non-decaying edge-weight
+   contribution, complementary to behavior), zero implementation yet.
+   Start with title/domain (no new extension capability needed); real
+   page-content analysis is explicit later scope, not part of this step.
+2. **Session detection and restore (§10)** — not started, a genuinely
    separate build. `sessions`/`session_members` exist in the schema but
    nothing populates or reads them.
-2. **Observations (§8)** — not started. The reopen→bookmark offer,
+3. **Observations (§8)** — not started. The reopen→bookmark offer,
    resource-cost reporting (needed for `rundown.py`'s `resource_cost` to
    stop being `[]`), context-split detection. Some of this will
    eventually want data from the app-side sensors (once built), but
    nothing here is blocked on them yet.
-3. **Deep clean mode** — recorded decision (see above), zero
+4. **Deep clean mode** — recorded decision (see above), zero
    implementation, deliberately deferred until basic organize
    (`request_organize`/`request_rundown`, both now wired) is fully
    working end-to-end.
-4. **Decide the empty-group question above** before the extension is
+5. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
 
 Two things adjacent to this track but NOT in it, worth knowing about so
