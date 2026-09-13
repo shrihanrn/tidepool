@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, scoring
+from . import db, graph, hashing, rules, scoring
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -212,13 +212,7 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
         return handle_sync_groups(conn, profile_id, message)
 
     if msg_type == "correction":
-        action = message.get("action")
-        target_id = message.get("target_id")
-        print(
-            f"tidepool-engine: received correction '{action}' for {target_id}, not yet persisted as a rule",
-            file=sys.stderr,
-        )
-        return {"type": "ack"}
+        return rules.record_correction(conn, profile_id, message)
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}

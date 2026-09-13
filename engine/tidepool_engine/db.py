@@ -457,3 +457,36 @@ def set_target_group(
         (group_id, int(manually_grouped), profile_id, target_id),
     )
     conn.commit()
+
+
+def find_rule(conn: sqlite3.Connection, profile_id: str, kind: str, pattern: str) -> Optional[str]:
+    row = conn.execute(
+        "SELECT action FROM rules WHERE profile_id = ? AND kind = ? AND pattern = ?",
+        (profile_id, kind, pattern),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def upsert_rule(conn: sqlite3.Connection, profile_id: str, kind: str, pattern: str, action: str, source: str) -> str:
+    """Most recent correction wins for a given (kind, pattern) -- e.g. if
+    a domain gets corrected to a different group later, that replaces the
+    old rule rather than leaving two conflicting ones. No unique index
+    backs this; the check-then-write is done in application code since
+    `rules` has no natural uniqueness constraint in the schema.
+    """
+    existing_id = conn.execute(
+        "SELECT id FROM rules WHERE profile_id = ? AND kind = ? AND pattern = ?",
+        (profile_id, kind, pattern),
+    ).fetchone()
+
+    if existing_id:
+        rule_id = existing_id[0]
+        conn.execute("UPDATE rules SET action = ?, source = ? WHERE id = ?", (action, source, rule_id))
+    else:
+        rule_id = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO rules (id, profile_id, kind, pattern, action, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (rule_id, profile_id, kind, pattern, action, source, now_ms()),
+        )
+    conn.commit()
+    return rule_id

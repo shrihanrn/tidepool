@@ -256,19 +256,31 @@ when the corresponding code actually gets written. Two are now done:
   renaming the old), not a hidden one. **Verified against real data**:
   captured a real user's 7 actual Chrome tab groups and every member tab
   correctly on the first live attempt — see Current status.
-- **Content signal is a gap-filler, never an override.** Domain-based
-  grouping (Tier 1) and embeddings (Tier 2) only apply to a target with
-  weak/no existing co-occurrence signal. The moment real behavioral
-  signal exists for that target, the graph wins outright. This is a
-  deliberate reading *against* `SPEC.md` §5.1's literal tier-authority
-  ordering (which states Tier 1 outranks Tier 2 unconditionally) —
-  decided explicitly to preserve the "behavior beats content" positioning
-  that's the actual point of the product. If this ever needs revisiting,
-  that's the tension to re-examine.
-- **Color and group-order preferences are corrections-become-rules too.**
-  Not just tab placement. A manual recolor or a manual reorder should
-  persist as a new `rules` kind, the same mechanism already planned for
-  tab-placement corrections — no new architecture, just new rule kinds.
+- **Content signal is a gap-filler, never an override — done.**
+  `rules.apply_domain_rule_if_gap` only returns a suggestion if the
+  target has zero co-occurrence edges; the moment real behavioral signal
+  exists, it's never consulted. This is a deliberate reading *against*
+  `SPEC.md` §5.1's literal tier-authority ordering (which states Tier 1
+  outranks Tier 2 unconditionally) — decided explicitly to preserve the
+  "behavior beats content" positioning that's the actual point of the
+  product. If this ever needs revisiting, that's the tension to
+  re-examine.
+- **Corrections become durable rules — done, on the engine side.**
+  `rules.record_correction` handles three actions: `moved_tab` (sets
+  `group_id`/`manually_grouped` on the target directly, and — since a
+  single correction should generalize, not just protect the one tab —
+  also upserts a `domain_group` rule if the target has a domain, so
+  future tabs from that domain get the gap-filler suggestion above),
+  `recolored_group` and `reordered_group` (both just update the `groups`
+  row directly plus its `manually_*` flag — no separate rule row needed,
+  since a group is already a persistent row of its own, unlike a domain
+  pattern which needs to generalize to tabs that don't exist yet).
+  **Not done: nothing sends these messages yet.** `extension/background.js`
+  has no listener for "user moved a tab between groups" or "user
+  recolored/reordered a group" (would need `chrome.tabGroups.onUpdated`,
+  `chrome.tabGroups.onMoved`, and watching `chrome.tabs.onUpdated`'s
+  `groupId` field for membership changes). The engine-side handling is
+  real and tested; the trigger for it doesn't exist yet.
 - **A tab with no real signal shouldn't be forced into a group at all.**
   This refines §5.4's "weak everywhere → refile from scratch" case: if a
   target is *also* low-scoring and effectively single-visit (the "opened
@@ -292,7 +304,7 @@ as an independent peer client.
 
 The Rust-to-Python migration described in `docs/MIGRATION-python-engine.md`
 is **complete for its own porting checklist (§4, steps 1–6)**: schema,
-rollup, and target/event capture ported faithfully (39 tests, ported
+rollup, and target/event capture ported faithfully (50 tests, ported
 1:1 from the original Rust test names/assertions, all passing); the
 bridge-2 socket server built and tested with genuinely concurrent client
 connections (not just one); `native_host.rs` reworked into a thin relay
