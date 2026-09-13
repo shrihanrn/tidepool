@@ -35,32 +35,159 @@ behind a decision, but `SPEC.md` wins on anything the two disagree on.
 
 ## Who's building what
 
-Three people, three independent tracks, split specifically so nobody
-blocks anybody else:
+**Phase 1 (schema/rollup/bridge, both app-side sensors) is done.**
+Three people, three independent tracks that didn't block each other:
 
 - **The engine (Python, `engine/tidepool_engine/`)** — the founder plus
   Claude. Everything under "Engine proper" in the build order below,
   plus content-based grouping (title/domain similarity feeding the
   co-occurrence graph as another edge-weight source — see the design
-  decision below). This is the track with the most done so far; see
-  Current status and "Next steps (engine track)" at the end of that
-  section for exactly where to pick up.
+  decision below). The track with the most done so far.
 - **Windows app-side sensor (`app/src-tauri/src/app_sensor.rs`)** —
-  Saarang, on a real Windows machine. Done, verified end-to-end — see
-  "The Windows app sensor" below.
+  Saarang. Done, verified end-to-end — see "The Windows app sensor"
+  below.
 - **macOS app-side sensor (`app/src-tauri/src/app_sensor_macos.rs`)** —
-  Mukil, on a real Mac. Done, verified end-to-end — see "The macOS app
-  sensor" below. Deliberately its own file rather than a `#[cfg]` split
-  inside `app_sensor.rs`, so this track and the Windows one never touch
-  the same file; `lib.rs` picks between them per-platform.
+  Mukil. Done, verified end-to-end — see "The macOS app sensor" below.
+  Deliberately its own file rather than a `#[cfg]` split inside
+  `app_sensor.rs`, so this track and the Windows one never touch the
+  same file; `lib.rs` picks between them per-platform.
 
-All three tracks report into the same schema and the same bridge-2
-protocol, so none of them need to coordinate closely day to day — the
-engine track doesn't need either sensor to exist to keep making progress
-(it's been validated against browser-only data all along), and the two
-sensor tracks don't depend on each other or on new engine work landing.
+**Phase 2 (build order steps 4-6: Actions, UI, Install) is the current
+division, below.** Same principle as phase 1 — independent lanes,
+minimal cross-track coordination — but the lanes themselves changed
+shape, since "observe behavior" (phase 1) and "act on it" (phase 2) are
+different jobs. See "Remaining v1 work division" further down for the
+full breakdown, ownership, sequencing, and the one real cross-track
+dependency phase 2 has that phase 1 didn't (dock/taskbar reordering and
+allowlisted quit need new engine-side decision logic before their
+execution side has anything real to consume — flagged explicitly there,
+not glossed over).
 
-## Repo layout
+- **UI (`app/src/`, currently the default Tauri template)** — the
+  founder, personally. Three panels, onboarding/permissions flow,
+  observation queue, the learned-about-you ledger, plus SPEC.md §6.3's
+  own dedicated design pass. Not split with Claude the way the engine
+  track is — this one's explicitly the founder's own build.
+- **The engine (Python + the extension-side JS execution work
+  described below)** — the founder plus Claude, continuing the same
+  track as phase 1.
+- **Windows Actions execution (`app/src-tauri/src/app_sensor.rs` /
+  `lib.rs`)** — Saarang. Taskbar reordering, allowlisted graceful quit,
+  app relaunch for session restore — all native Rust/Win32, no
+  extension dependency, same file/lane as his sensor work.
+- **macOS Actions execution (`app/src-tauri/src/app_sensor_macos.rs` /
+  `lib.rs`) plus extension-side (JS) execution** — Mukil. Dock
+  reordering and allowlisted quit mirror Saarang's Windows work exactly,
+  same no-extension-dependency lane. The extension-side piece
+  (`organize_plan` execution, correction-message triggers, session-tab
+  restore in `extension/background.js`) is different: it's genuinely
+  OS-agnostic JS, so it doesn't have to be "the Mac person's" job for
+  platform reasons — it's assigned to Mukil specifically because his
+  machine is the one that can actually test it end-to-end (Saarang's
+  extension is blocked, per the unresolved native-messaging registration
+  issue from earlier in this project). If Mukil's extension turns out to
+  be blocked too, this becomes a shared blocker to solve, not a task to
+  quietly stall on.
+
+All tracks report into the same schema and the same bridge-2 protocol,
+so day-to-day coordination stays minimal — but read "Remaining v1 work
+division" before starting phase 2 work, since (unlike phase 1) a couple
+of these tasks have a real ordering dependency on new engine work.
+
+## Remaining v1 work division
+
+Full breakdown of everything left before v1 is complete (SPEC.md §3:
+"build v1 to the full spec below — do not trim" — nothing here is
+optional scope). Both sensor cofounders have current, already-dispatched
+work in flight (Saarang: constant calibration; Mukil: extension
+connectivity check, sleep/lock detection, calibration) — everything
+below is sequenced **after** that, not a replacement for it.
+
+**Engine (founder + Claude) — continuing, no change in ownership:**
+- Rest of §8 observations: resource cost (§8.1, blocked on app-side
+  sensors sending real process data — not built on either platform
+  yet), context-split detection (§8.3), the learned-about-you ledger
+  (§8.4).
+- Notification delivery — blocked on a real architecture gap: bridge
+  2's server only ever responds to a request on the same connection,
+  there's no mechanism yet for the engine to push an unprompted message
+  to a connected client. Needs solving before real OS notifications
+  (not just the in-app queue) can work at all.
+- Deep clean mode (recorded decision, zero implementation).
+- Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
+  scope, tabled but not deferred — see the correction recorded earlier
+  in this file).
+- **New, needed to unblock Saarang's and Mukil's dock/quit execution
+  work below**: `dock_order` (already anticipated in
+  `MIGRATION-python-engine.md`'s `organize_plan` sketch, never
+  implemented) — recency-based ordering for `app`-kind targets, same
+  spirit as `ordering.py`'s group ordering but for dock/taskbar icons —
+  and a quit-candidate identification (an idle, allowlisted,
+  low-scoring app — same shape as `maintenance.py`'s dead-weight
+  detection, applied to apps). Per this project's "engine decides,
+  client executes" principle, the *decision* of what to reorder/quit
+  belongs here, not in the Rust sensors.
+
+**UI (founder, personally, not a Claude-paired track):** three panels,
+onboarding/permissions flow (this is also where the §9.1 quit-allowlist
+picker lives — "user explicitly picks, once during setup, which
+applications are quittable"), observation queue, the learned-about-you
+ledger, and SPEC.md §6.3's dedicated design pass.
+
+**Saarang (Windows), after current calibration work — Rust/Win32,
+`app_sensor.rs`/`lib.rs`, no extension dependency:**
+1. Taskbar reordering execution (§9.1) — reversible, same decay-based
+   sort as tab groups, manually-positioned items are Tier 0 and never
+   auto-moved. Can be built and tested against synthetic/hardcoded
+   ordering input first, independent of the engine — wire it to the
+   real `dock_order` field once that lands.
+2. Allowlisted graceful-quit execution (§9.1) — always a graceful quit
+   request, never a force-quit; this is a hard requirement, not a
+   nice-to-have. The allowlist itself is a UI/onboarding concept that
+   doesn't exist yet (that's the founder's UI track) — build the
+   execution mechanism now against a simple local placeholder (a
+   hardcoded list or a local config file), clearly marked temporary,
+   swapped for the real onboarding-driven allowlist once UI ships.
+3. Windows app-relaunch-by-identity — spawning a Windows app given its
+   exe path, for session restore (§10) once `sessions.py`'s restore
+   plan is consumed by anything.
+4. Later, not now: Windows code signing (§14 step 6) — real time budget
+   needed, don't start until the above is stable.
+
+**Mukil (macOS), after current extension-check/sleep-lock/calibration
+work — two lanes:**
+
+*Lane 1 — Rust/Cocoa, `app_sensor_macos.rs`/`lib.rs`, no extension
+dependency, mirrors Saarang's Windows lane exactly:*
+1. Dock reordering execution (§9.1) — same decay-based sort, same Tier
+   0 exemption, same "build against synthetic input, wire to the real
+   `dock_order` field later" sequencing as Saarang's taskbar item.
+2. Allowlisted graceful-quit execution (§9.1) — same placeholder-
+   allowlist approach as Saarang's item 2, same hard graceful-only
+   requirement.
+3. macOS app-relaunch-by-bundle-id, for session restore.
+4. Later, not now: macOS notarization (§14 step 6).
+
+*Lane 2 — extension-side JS, `extension/background.js`, genuinely
+OS-agnostic (assigned here because your machine is the one that can
+test it end-to-end, not because it's Mac-specific work):*
+5. `organize_plan` execution — `chrome.tabGroups.move()`/
+   `chrome.tabs.group()` calls responding to a real plan from
+   `request_organize`. `native_host.rs` already relays it unchanged
+   (it's a dumb relay); nothing on the extension side calls it yet.
+6. Correction-message triggers — `chrome.tabGroups.onUpdated`/
+   `onMoved`, and watching `chrome.tabs.onUpdated`'s `groupId` field for
+   membership changes — sending `moved_tab`/`recolored_group`/
+   `reordered_group`/`set_closure_preference` corrections back to the
+   engine. All four are real, tested engine-side (`rules.py`); none of
+   them have ever had a trigger.
+7. Session-tab restore — `chrome.tabs.create()` calls per a
+   `session_restore_plan`'s `tabs` list from `request_session_restore`.
+
+If lane 2 turns out to be blocked by the same native-messaging issue
+Saarang hit, stop and report back rather than working around it quietly
+— that's a shared problem to solve, not something to route around per
+person.
 
 ```
 tidepool/
