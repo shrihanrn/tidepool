@@ -33,6 +33,32 @@ product/schema/behavior decisions are untouched by it.
 positioning document `SPEC.md` was derived from — useful for the "why"
 behind a decision, but `SPEC.md` wins on anything the two disagree on.
 
+## Who's building what
+
+Three people, three independent tracks, split specifically so nobody
+blocks anybody else:
+
+- **The engine (Python, `engine/tidepool_engine/`)** — the founder plus
+  Claude. Everything under "Engine proper" in the build order below.
+  This is the track with the most done so far; see Current status and
+  "Next steps (engine track)" at the end of that section for exactly
+  where to pick up.
+- **Windows app-side sensor (`app/src-tauri/src/app_sensor.rs`)** — one
+  cofounder, on a real Windows machine. Done, verified end-to-end — see
+  "The Windows app sensor" below.
+- **macOS app-side sensor** — the other cofounder, on a real Mac. Not
+  started yet. Same job as the Windows one (application focus/idle,
+  reporting to the engine over bridge 2) but needs macOS-specific APIs
+  (NSWorkspace/CoreGraphics) instead of Win32 calls — see "The Windows
+  app sensor" below for the pattern to mirror, not the platform calls
+  themselves.
+
+All three tracks report into the same schema and the same bridge-2
+protocol, so none of them need to coordinate closely day to day — the
+engine track doesn't need either sensor to exist to keep making progress
+(it's been validated against browser-only data all along), and the two
+sensor tracks don't depend on each other or on new engine work landing.
+
 ## Repo layout
 
 ```
@@ -452,6 +478,41 @@ form yet.
 
 Group ordering, session detection, and observation generation are still
 **not started** — that's the rest of step 3 in the build order above.
+
+### Next steps (engine track), in order
+
+1. **Group ordering (§5.6)** — recency-based default position, with
+   Tier 0 (`manually_positioned`)/learned-reorder overrides winning.
+   `db.py`'s `update_group_position` already has the Tier 0 protection
+   built in; nothing computes the actual ordering yet.
+2. **Wire `request_organize`** — currently a stub
+   (`{"type": "error", "message": "organize not implemented yet"}` in
+   `bridge.py`). Everything it needs already exists and is tested:
+   `clustering.py` for new groups, `maintenance.py` for re-examining
+   existing placements, and (once step 1 lands) `ordering.py` for
+   position. This step is specifically about calling all of them in the
+   right sequence and assembling one real `organize_plan` response.
+3. **Wire `request_rundown`** — same situation. `maintenance.py` already
+   produces `dead_weight` and `quick_lookup` lists; nothing routes them
+   into this response yet.
+4. **Session detection and restore (§10)** — not started, a genuinely
+   separate build. `sessions`/`session_members` exist in the schema but
+   nothing populates or reads them.
+5. **Observations (§8)** — not started. The reopen→bookmark offer,
+   resource-cost reporting, context-split detection. Some of this will
+   eventually want data from the app-side sensors (once built), but
+   nothing here is blocked on them yet.
+6. **Deep clean mode** — recorded decision (see above), zero
+   implementation, deliberately deferred until basic organize (steps
+   1–3 above) is fully working end-to-end.
+
+Two things adjacent to this track but NOT in it, worth knowing about so
+they aren't mistaken for done: nothing in the extension yet executes an
+`organize_plan` once `request_organize` starts returning real ones
+(`native_host.rs` will relay it unchanged — it's a dumb relay — but
+`extension/background.js` has no code to call
+`chrome.tabGroups.move()`/`chrome.tabs.group()` on receiving one), and
+nothing sends `correction` messages yet (see the Tier 1 entry above).
 
 Windows: bridge 2 is a loopback TCP socket (§2.4), which needs no
 platform-specific code — the earlier Unix-socket/named-pipe design (§2.3)
