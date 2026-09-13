@@ -513,15 +513,44 @@ regardless of how many times it was ever visited — decay only
 remembers recency, not depth of history. So `_dead_weight_min_days`
 widens the required quiet period once a target crosses
 `HEAVILY_USED_VISIT_THRESHOLD` (10, a starting guess) total visits, to
-`HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS` (45, vs. the normal 14) — a target
-with a long track record earns a longer grace period before a quiet
-stretch counts as abandonment. Same "adaptive to this target's own
-history, not one fixed number for everyone" pattern as `rules.py`'s
-per-user reorder-freeze threshold. Deliberately scoped to per-target
-dead-weight only (the concrete "specific tab(s) inside a group" case
-raised) — `find_dead_groups`' whole-group check doesn't have this
-adaptive grace period yet; extend it the same way if group-level false
-positives turn out to matter too.
+`HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS` (14, vs. the normal 5 — see the
+retuning below for why these moved from 45/14) — a target with a long
+track record earns a longer grace period before a quiet stretch counts
+as abandonment. Same "adaptive to this target's own history, not one
+fixed number for everyone" pattern as `rules.py`'s per-user
+reorder-freeze threshold. Deliberately scoped to per-target dead-weight
+only (the concrete "specific tab(s) inside a group" case raised) —
+`find_dead_groups`' whole-group check doesn't have this adaptive grace
+period yet; extend it the same way if group-level false positives turn
+out to matter too.
+
+**Retuned immediately after, for time-to-first-result: a consumer
+shouldn't need to run the app for over a month before the rundown ever
+shows them anything.** The first attempt at this (`DEAD_WEIGHT_MIN_DAYS
+= 14`, `HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS = 45`) turned out not to
+control that at all for any target with real recorded usage —
+`DEAD_WEIGHT_SCORE_THRESHOLD` (0.5) was the actual bottleneck, and the
+two only *looked* independent. With `DEFAULT_HALF_LIFE_DAYS = 7.0`
+(`scoring.py`) and log-scaled reinforcement, a single typical 10-60
+second visit didn't decay under a 0.5 threshold until **~16-21 days**
+had passed, no matter what `DEAD_WEIGHT_MIN_DAYS` said (a target with
+*zero* recorded events scores exactly 0 and was never affected by this
+— only real, visited-at-least-once tabs were stuck waiting on decay).
+Fixed by raising `DEAD_WEIGHT_SCORE_THRESHOLD` to 1.5 alongside lowering
+the day thresholds — `DEAD_WEIGHT_MIN_DAYS` 14→5,
+`HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS` 45→14 (keeping roughly the same
+~3x ratio between them), `GROUP_DEAD_MIN_DAYS` 14→5 to match. Net
+effect, verified in
+`test_a_typical_lightly_used_tab_flags_within_a_week_not_three`: a
+typical light visit now flags within ~5-10 days: a genuine multi-minute
+single session still proportionally takes longer (~13.5 days) rather
+than being flatly overridden, which is the intended, more honest
+behavior, not a bug to fix later — deeper single engagements should
+take longer to call abandoned than shallow ones. Lesson worth keeping
+in mind for any future retuning here: a day-count threshold and a
+score threshold that both gate the same outcome can silently make one
+of them decorative — check which one actually binds before assuming a
+single number change will move the needle.
 
 **`QUICK_LOOKUP_SCORE_THRESHOLD` was caught and fixed during testing, not
 after**: an initial value of 0.5 was structurally unreachable, since the

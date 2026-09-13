@@ -57,31 +57,52 @@ from . import db, graph, scoring
 # usage data to check against.
 HOME_WEIGHT_THRESHOLD = 1.0
 RELOCATION_WEIGHT_THRESHOLD = 2.0
-DEAD_WEIGHT_MIN_DAYS = 14.0
-DEAD_WEIGHT_SCORE_THRESHOLD = 0.5
-# `score` alone can't tell "visited once, ages ago" apart from "visited
-# 50 times over two years, just quiet the last few weeks": with a 7-day
-# half-life, ANY target's cumulative decayed score is negligible well
-# before DEAD_WEIGHT_MIN_DAYS is even reached, regardless of how many
-# times it was visited historically -- exponential decay only remembers
-# recency, not depth of history. A target that's proven itself
-# repeatedly over time deserves more benefit of the doubt during a quiet
-# stretch than one that was only ever opened once or twice, so the
-# staleness bar itself scales with visit count instead. Same "adaptive
-# to this target's own history, not one fixed number for everyone"
-# pattern as rules.py's per-user reorder freeze threshold -- two
-# buckets, starting-guess constants, tune once there's real usage.
+# Time-to-first-result matters for a consumer product: someone shouldn't
+# need to run the app for over a month before the rundown ever shows
+# them anything. DEAD_WEIGHT_MIN_DAYS alone doesn't control that,
+# though -- DEAD_WEIGHT_SCORE_THRESHOLD does, and the two only look
+# independent. With DEFAULT_HALF_LIFE_DAYS=7.0 (scoring.py) and
+# log-scaled reinforcement, a single typical 10-60 second visit doesn't
+# decay under the *old* threshold (0.5) until ~16-21 days have passed,
+# regardless of what DEAD_WEIGHT_MIN_DAYS says -- the score check was
+# the actual bottleneck, not the day count. (A target with zero
+# recorded events scores exactly 0 and was never affected by this --
+# only real, visited-at-least-once tabs were stuck waiting on decay.)
+# Raising the threshold to 1.5 brings that down to ~5-10 days for
+# typical light usage, with longer single engagements still
+# proportionally taking longer (a genuine 5-minute session takes ~13.5
+# days) -- not a flat override, just a less punishing bar. Both this
+# and DEAD_WEIGHT_MIN_DAYS had to move together; changing one without
+# the other wouldn't have delivered faster real-world results.
+DEAD_WEIGHT_MIN_DAYS = 5.0
+DEAD_WEIGHT_SCORE_THRESHOLD = 1.5
+# A target that's proven itself repeatedly over time deserves more
+# benefit of the doubt during a quiet stretch than one that was only
+# ever opened once or twice, so the staleness bar itself scales with
+# visit count instead of using score alone -- `score` can't tell
+# "visited once, ages ago" apart from "visited 50 times over two years,
+# just quiet the last few weeks," since with a 7-day half-life any
+# target's cumulative decayed score is negligible well before either
+# day threshold below is reached, regardless of total visit count.
+# Same "adaptive to this target's own history, not one fixed number for
+# everyone" pattern as rules.py's per-user reorder freeze threshold --
+# two buckets, starting-guess constants, tune once there's real usage.
+# 14 days (not 45) for the same reason DEAD_WEIGHT_MIN_DAYS moved: a
+# heavily-used tab still gets meaningfully more grace than a
+# lightly-used one (roughly the same ~3x ratio as before), just without
+# making a consumer wait a month and a half to see it.
 HEAVILY_USED_VISIT_THRESHOLD = 10
-HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS = 45.0
+HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS = 14.0
 # SPEC.md §5.5 distinguishes two decay levels: a dead tab inside a group
 # that's still active (DEAD_WEIGHT_* above, per-target) vs. a group
 # that's stopped being used entirely. GROUP_DEAD_MIN_DAYS is the latter
 # -- deliberately just a recency check against groups.last_focused_at
 # (the same signal ordering.py already reads for position) rather than
 # an aggregate of member scores, since that's simpler and there's no
-# existing per-group score to reuse. Same starting-guess status as every
-# other threshold here.
-GROUP_DEAD_MIN_DAYS = 14.0
+# existing per-group score to reuse. Matches the new DEAD_WEIGHT_MIN_DAYS
+# for the same time-to-first-result reasoning; still a starting-guess
+# constant, not a measured one.
+GROUP_DEAD_MIN_DAYS = 5.0
 # Not 0.5 -- the extension's own MIN_FOCUS_DURATION_MS floor (750ms)
 # means no real event ever reaches the engine below
 # reinforcement_increment(750ms) =~ 0.56, so a 0.5 threshold would make

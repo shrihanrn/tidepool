@@ -61,7 +61,7 @@ def test_well_homed_but_stale_tab_is_flagged_dead_weight(conn):
     set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
     set_target_group(conn, "test-profile", b, group_id, manually_grouped=False)
     # A large raw weight, not just barely above threshold -- it needs to
-    # survive ~2 half-lives of decay (14 days) and still clear
+    # survive DEAD_WEIGHT_MIN_DAYS of decay and still clear
     # HOME_WEIGHT_THRESHOLD, otherwise the edge itself going weak would
     # trigger the eviction path before dead-weight is ever considered.
     # This is realistic, not contrived: heavy historical usage between A
@@ -80,6 +80,28 @@ def test_well_homed_but_stale_tab_is_flagged_dead_weight(conn):
     # Still in its group -- dead-weight is a recommendation, not a move.
     stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
     assert stored_group_id == group_id
+
+
+def test_a_typical_lightly_used_tab_flags_within_a_week_not_three(conn):
+    """Regression guard for the time-to-first-result fix: a single
+    modest-length visit (not a zero-event target, which always scored 0
+    and was never affected by this) used to need ~16-21 days to decay
+    under the old DEAD_WEIGHT_SCORE_THRESHOLD=0.5 regardless of
+    DEAD_WEIGHT_MIN_DAYS. It should now cross well inside 10 days."""
+    group_id = create_group(conn, "test-profile", GroupInput(name="Work"))
+    a = _target(conn, "hash-a")
+    b = _target(conn, "hash-b")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    set_target_group(conn, "test-profile", b, group_id, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=500.0)
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=30_000)  # one typical 30s visit
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, a))
+
+    now = 1000 + int(10 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert len(result["dead_weight"]) == 1
+    assert result["dead_weight"][0]["target_id"] == a
 
 
 def test_heavily_used_tab_gets_a_longer_grace_period_before_dead_weight(conn):
