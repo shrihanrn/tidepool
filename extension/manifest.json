@@ -9,6 +9,6 @@
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["nativeMessaging", "tabs"],
+  "permissions": ["nativeMessaging", "tabs", "tabGroups"],
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA42A2QGkr8XAQ/dtgn2sq8LTVctXHN4j/pp0GqzeIMJjcBmnegCAWmOG2jxoDH0SG3hKYdYcoApd4GFuj5+5dd+pOhsgLcahdF8/WN439WZYGBfg2T3A3UE9GvMuCTaQabiOCKKTp71fcL8WyP9CfPaL6meAK/p/EqrHlYvtVLe+T9Hd6e2IbXFPRTZUIAjeNt+bjAqQMjZt2gCetG7HA1hXQdnJfAicf9qE6Fe9Vj7+kHjymvU+z7PRviASLjEoS/OdkfB2J6JPcksJ6DIsT7/Gmj9gxzOVtS79kSEhmn0aw2FGcc7PrGxRhpQdsGTIB3p8KiS97r+bKLRHvZl8xVQIDAQAB"
 }

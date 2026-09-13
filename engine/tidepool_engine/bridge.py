@@ -124,6 +124,68 @@ def handle_event(conn: sqlite3.Connection, profile_id: str, message: dict[str, A
     return {"type": "ack", "target_id": resolved_target_id}
 
 
+def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[str, Any]) -> dict[str, Any]:
+    """Tier 0 bootstrap (SPEC.md §5.1): persists Chrome's *existing* tab
+    groups the moment the extension connects -- name, color, order, and
+    membership -- with zero behavioral history required, since the user
+    already expressed these preferences by making the groups themselves.
+    Never overridden by anything downstream (manually_positioned/
+    manually_colored/manually_grouped are all set here).
+
+    Malformed individual group/tab entries are skipped rather than
+    failing the whole sync -- one bad entry from a Chrome API edge case
+    shouldn't lose everything else the user already organized.
+    """
+    incoming_groups = message.get("groups")
+    if not isinstance(incoming_groups, list):
+        return {"type": "error", "message": "sync_groups needs a groups list"}
+
+    groups_synced = 0
+    tabs_synced = 0
+
+    for incoming in incoming_groups:
+        if not isinstance(incoming, dict):
+            continue
+        name = incoming.get("name", "")
+        color = incoming.get("color")
+        position = incoming.get("position", 0)
+        tabs = incoming.get("tabs", [])
+        if not isinstance(tabs, list):
+            tabs = []
+
+        group_id = db.find_user_group_by_name(conn, profile_id, name)
+        if group_id is None:
+            group_id = db.create_group(
+                conn,
+                profile_id,
+                db.GroupInput(
+                    name=name,
+                    color=color,
+                    position=position,
+                    manually_positioned=True,
+                    manually_colored=True,
+                    source="user",
+                ),
+            )
+        else:
+            db.update_group_position(conn, profile_id, group_id, position, manually_positioned=True)
+            if color:
+                db.update_group_color(conn, profile_id, group_id, color, manually_colored=True)
+        groups_synced += 1
+
+        for tab in tabs:
+            if not isinstance(tab, dict):
+                continue
+            target_input, err = _resolve_target(tab)
+            if err:
+                continue
+            target_id = db.upsert_target(conn, profile_id, target_input)
+            db.set_target_group(conn, profile_id, target_id, group_id, manually_grouped=True)
+            tabs_synced += 1
+
+    return {"type": "ack", "groups_synced": groups_synced, "tabs_synced": tabs_synced}
+
+
 # Message types that exist in the protocol (migration doc §3) but whose
 # underlying engine logic (SPEC.md §5 organize/tiers, §10 sessions, §5.1
 # rule persistence, §8 observations) hasn't been built yet -- this
@@ -145,6 +207,9 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
 
     if msg_type == "event":
         return handle_event(conn, profile_id, message)
+
+    if msg_type == "sync_groups":
+        return handle_sync_groups(conn, profile_id, message)
 
     if msg_type == "correction":
         action = message.get("action")

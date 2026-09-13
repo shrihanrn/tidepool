@@ -430,3 +430,30 @@ def list_groups(conn: sqlite3.Connection, profile_id: str) -> list[sqlite3.Row]:
     ).fetchall()
     conn.row_factory = None
     return rows
+
+
+def find_user_group_by_name(conn: sqlite3.Connection, profile_id: str, name: str) -> Optional[str]:
+    """Matches a Tier 0 bootstrap group to a previously-seen one by name.
+
+    Honest limitation: Chrome's own tab group ids are session-local and
+    reset on every browser restart, so there is no stable identity to
+    match against across sessions -- name is the best available proxy.
+    Renaming a group in Chrome will be treated as a new group rather than
+    a rename of the old one. Acceptable for a first pass; revisit if this
+    proves wrong in practice.
+    """
+    row = conn.execute(
+        "SELECT id FROM groups WHERE profile_id = ? AND source = 'user' AND name = ?",
+        (profile_id, name),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def set_target_group(
+    conn: sqlite3.Connection, profile_id: str, target_id: str, group_id: str, manually_grouped: bool = True
+) -> None:
+    conn.execute(
+        "UPDATE targets SET group_id = ?, manually_grouped = ? WHERE profile_id = ? AND id = ?",
+        (group_id, int(manually_grouped), profile_id, target_id),
+    )
+    conn.commit()

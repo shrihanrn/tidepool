@@ -236,18 +236,26 @@ the data it would depend on is actually being logged yet.
 ### Design decisions made ahead of building them (step 3 continuation)
 
 Recorded here so they don't get lost between when they were decided and
-when the corresponding code actually gets written:
+when the corresponding code actually gets written. Two are now done:
 
-- **A `groups` table needs adding to the schema.** `SPEC.md` §4.1 has
-  `targets.group_id` but no actual table to hold a group's name, color,
-  or position — nothing to reference. Not a spec violation to add, same
-  category of departure as `event_daily_rollups` (§4.2).
-- **Tier 0 bootstrap.** The moment the extension connects, read Chrome's
-  *existing* tab groups (name, color, order, membership) via
-  `chrome.tabGroups`/`chrome.tabs` and persist them as Tier 0 (manually
-  grouped, never auto-moved) — before any behavioral data exists. This
-  needs a new bridge message type (extend the protocol, per the migration
-  doc's own "extend message types as implementation surfaces gaps").
+- **`groups` table — done.** Added to the schema (`db.py`): name, color,
+  position, `manually_positioned`/`manually_colored` Tier 0 flags,
+  `source` ('user' | 'engine'). Not in `SPEC.md` §4.1 verbatim, same
+  category of departure as `event_daily_rollups` (§4.2) — the spec has
+  `targets.group_id` but never defined a table for it to reference.
+- **Tier 0 bootstrap — done.** A new `sync_groups` bridge message,
+  triggered from `extension/background.js` on every fresh connection
+  (`connect()`) and explicitly on install (`chrome.runtime.onInstalled`).
+  Reads Chrome's *existing* tab groups via `chrome.tabGroups`/`chrome.tabs`
+  (needs the `tabGroups` permission, added to `manifest.json`) and
+  persists them via `bridge.py`'s `handle_sync_groups` — before any
+  behavioral data exists. Matching a group across sessions is by name
+  (`db.find_user_group_by_name`) since Chrome's own group ids are
+  session-local and don't survive a browser restart — an honest, stated
+  limitation (renaming a group in Chrome creates a new one rather than
+  renaming the old), not a hidden one. **Verified against real data**:
+  captured a real user's 7 actual Chrome tab groups and every member tab
+  correctly on the first live attempt — see Current status.
 - **Content signal is a gap-filler, never an override.** Domain-based
   grouping (Tier 1) and embeddings (Tier 2) only apply to a target with
   weak/no existing co-occurrence signal. The moment real behavioral
@@ -284,7 +292,7 @@ as an independent peer client.
 
 The Rust-to-Python migration described in `docs/MIGRATION-python-engine.md`
 is **complete for its own porting checklist (§4, steps 1–6)**: schema,
-rollup, and target/event capture ported faithfully (27 tests, ported
+rollup, and target/event capture ported faithfully (39 tests, ported
 1:1 from the original Rust test names/assertions, all passing); the
 bridge-2 socket server built and tested with genuinely concurrent client
 connections (not just one); `native_host.rs` reworked into a thin relay

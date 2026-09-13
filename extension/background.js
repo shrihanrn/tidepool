@@ -58,6 +58,14 @@ function connect() {
     }
     port = null;
   });
+  // Tier 0 bootstrap (SPEC.md §5.1): every fresh connection re-syncs
+  // whatever the user has already organized in Chrome, before any
+  // behavioral data exists. Tied to connection lifetime rather than a
+  // separate timer/listener -- a new connection (fresh install, browser
+  // restart, or a service worker restart reconnecting) is exactly the
+  // moment "what does Chrome's tab group state actually look like right
+  // now" is worth re-checking.
+  syncExistingGroups();
   return port;
 }
 
@@ -68,6 +76,53 @@ function send(message) {
   } catch (e) {
     console.warn("tidepool: failed to send, will reconnect on next event:", e);
     port = null;
+  }
+}
+
+// Tier 0 bootstrap: reads Chrome's *existing* tab groups -- name, color,
+// tab order, membership -- and reports them as a single sync_groups
+// message. This is the "know what the user already organized, with zero
+// behavioral history" mechanism discussed for the product: the user
+// already told Chrome what they want by making these groups themselves,
+// so there's nothing to infer, only to read.
+//
+// Best-effort, not universal: a group's on-screen position isn't a
+// direct Chrome API field, so it's approximated as the lowest tab index
+// among the group's own (trackable) member tabs -- correct for the
+// common case of contiguous, non-interleaved groups, not guaranteed
+// for every possible arrangement.
+async function syncExistingGroups() {
+  try {
+    const groups = await chrome.tabGroups.query({});
+    if (groups.length === 0) return;
+
+    const allTabs = await chrome.tabs.query({});
+    const payload = [];
+
+    for (const group of groups) {
+      const memberTabs = allTabs
+        .filter((t) => t.groupId === group.id && t.url && TRACKABLE_URL_PATTERN.test(t.url))
+        .sort((a, b) => a.index - b.index);
+      if (memberTabs.length === 0) continue;
+
+      payload.push({
+        name: group.title || "",
+        color: group.color,
+        position: Math.min(...memberTabs.map((t) => t.index)),
+        tabs: memberTabs.map((t) => ({
+          kind: "tab",
+          url: t.url,
+          title: t.title || t.url,
+          pinned: !!t.pinned,
+        })),
+      });
+    }
+
+    if (payload.length > 0) {
+      send({ type: "sync_groups", groups: payload });
+    }
+  } catch (e) {
+    console.warn("tidepool: failed to sync existing groups:", e);
   }
 }
 
@@ -118,6 +173,11 @@ function startTrackingFocus(tabId) {
 
 chrome.runtime.onInstalled.addListener(() => {
   console.log("Tidepool extension installed");
+  // Explicit trigger for the guaranteed "day one, zero activity" moment
+  // -- connect() would also sync on the first lazy connection anyway
+  // (e.g. the first focus event), but that could be seconds or minutes
+  // away. This makes it happen immediately on install instead.
+  connect();
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
