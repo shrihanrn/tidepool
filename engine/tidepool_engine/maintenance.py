@@ -12,6 +12,33 @@ Tier-0-vs-decay-visibility distinction, from this session's product
 conversation about wanting decluttering even inside manually-organized
 groups).
 
+**Two organize modes: `MODE_BASIC` (default) and `MODE_DEEP_CLEAN`
+(opt-in), per the recorded CLAUDE.md decision.** In basic mode, Tier 0
+is what's described above -- absolute. In deep clean, that boundary
+narrows to pinned tabs only: `manually_grouped` no longer exempts a
+target from eviction/relocation/refiling here, and `ordering.py` lifts
+the matching exemption for `manually_positioned`/
+`dock_manually_positioned`. Pinned tabs are unaffected by mode -- SPEC.md
+gives `pinned` no decay-visibility-style carve-out in either mode, so
+the pinned check below runs unconditionally. Closing stays
+consent-gated via the rundown in both modes; only placement/ordering
+widens.
+
+**Deep clean is also more willing to act on ordinary, non-Tier-0
+signal, not just Tier 0 overrides** -- explicit product direction: it's
+aimed at a user who feels like *nothing* about their current
+organization is right and wants a visibly bigger reorganization on
+opt-in, not just "the handful of locked things are now unlocked."
+`_weight_thresholds`/`DEEP_CLEAN_WEIGHT_SCALE` below make both weight
+comparisons easier to satisfy for the whole run in deep clean mode (the
+"well-homed" bar goes up, the "strong elsewhere" bar goes down), so a
+borderline eviction/relocation that basic mode would leave alone gets
+acted on -- "a medium amount further," per explicit guidance, not the
+most aggressive setting that would still technically work.
+`clustering.py`'s `MIN_CLUSTER_EDGE_WEIGHT` gets the same
+lower-the-bar treatment (see `organize.py`), so clustering is also more
+willing to form a new group out of weakly-connected ungrouped targets.
+
 **Dead-weight staleness scales with how much history a target has
 proven, not just how quiet it's been lately.** A rarely-opened but
 genuinely important tab (checked every couple months, always for a
@@ -138,11 +165,60 @@ QUICK_LOOKUP_MAX_VISITS = 1
 # guess, same as everything else here.
 QUIT_CANDIDATE_MIN_IDLE_MS = 2 * 60 * 60 * 1000  # 2 hours
 
+# The two organize modes (CLAUDE.md's recorded decision). String
+# constants rather than an enum -- these cross the bridge-2 wire as
+# plain JSON, so a bare string is what a client actually sends.
+MODE_BASIC = "basic"
+MODE_DEEP_CLEAN = "deep_clean"
+VALID_MODES = {MODE_BASIC, MODE_DEEP_CLEAN}
+
+# Product direction (explicit, this session): deep clean is aimed at a
+# user who feels like *nothing* about their current organization is
+# right and wants a genuinely noticeable reorganization when they opt
+# in -- not just "the few things that were locked are now unlocked."
+# Lifting the Tier 0 exemption alone (see MODE_DEEP_CLEAN's use below)
+# doesn't accomplish that by itself for a target that was never Tier 0
+# to begin with: an ordinary engine-owned tab already goes through
+# eviction/relocation in *both* modes, so if its weights sit just short
+# of HOME_WEIGHT_THRESHOLD/RELOCATION_WEIGHT_THRESHOLD, basic mode
+# already leaves it alone -- deep clean should be visibly more willing to
+# act on that same borderline signal.
+#
+# DEEP_CLEAN_WEIGHT_SCALE (0.5 -- a deliberate middle setting, not the
+# most aggressive value that would still work, per "a medium amount
+# further... not too too far") does that, applied in *opposite*
+# directions to the two thresholds it touches, since "weak at home" and
+# "strong elsewhere" are opposite comparisons: HOME_WEIGHT_THRESHOLD is
+# divided by this scale (raising the bar for "well-homed enough to
+# leave alone" makes weak_at_home trigger more readily on the same raw
+# weight), while RELOCATION_WEIGHT_THRESHOLD and clustering.py's
+# MIN_CLUSTER_EDGE_WEIGHT (see organize.py) are *multiplied* by it
+# (lowering the bar makes "strong enough elsewhere to relocate to" and
+# "strong enough to form a new cluster" both trigger more readily on the
+# same raw weight). Pinned tabs stay untouchable regardless of mode (see
+# below), and closing/dead-weight visibility is completely unaffected by
+# this constant -- only placement/clustering aggressiveness. Starting
+# guess, same as every other threshold in this engine -- tune once
+# there's real usage to judge "medium" against.
+DEEP_CLEAN_WEIGHT_SCALE = 0.5
+
 
 def _dead_weight_min_days(visits: int) -> float:
     if visits >= HEAVILY_USED_VISIT_THRESHOLD:
         return HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS
     return DEAD_WEIGHT_MIN_DAYS
+
+
+def _weight_thresholds(mode: str) -> tuple[float, float]:
+    """(home_weight_threshold, relocation_weight_threshold) for this
+    mode -- see DEEP_CLEAN_WEIGHT_SCALE above for why deep clean scales
+    these in *opposite* directions (raising the "well-homed" bar,
+    lowering the "strong elsewhere" bar) rather than only lifting the
+    Tier 0 gate.
+    """
+    if mode == MODE_DEEP_CLEAN:
+        return HOME_WEIGHT_THRESHOLD / DEEP_CLEAN_WEIGHT_SCALE, RELOCATION_WEIGHT_THRESHOLD * DEEP_CLEAN_WEIGHT_SCALE
+    return HOME_WEIGHT_THRESHOLD, RELOCATION_WEIGHT_THRESHOLD
 
 
 def _group_weights(conn: sqlite3.Connection, profile_id: str, target_id: str, now_ms: int) -> dict[str, float]:
@@ -271,7 +347,7 @@ def find_dead_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> 
 
 
 def maintain_groups(
-    conn: sqlite3.Connection, profile_id: str, now_ms: int, dry_run: bool = False
+    conn: sqlite3.Connection, profile_id: str, now_ms: int, dry_run: bool = False, mode: str = MODE_BASIC
 ) -> dict[str, list[dict[str, Any]]]:
     """Re-examines every currently-grouped target. Returns what happened,
     categorized -- callers (`organize.py`/`rundown.py`) decide what to
@@ -286,10 +362,16 @@ def maintain_groups(
     Organize action (`organize.py`, `dry_run=False`) is allowed to change
     placement. Same detection logic either way, so the two callers can
     never disagree about what counts as weak-at-home/strong-elsewhere.
+
+    `mode=MODE_DEEP_CLEAN` narrows Tier 0 to pinned-only for this call --
+    see the module docstring. Callers are responsible for validating
+    `mode` against `VALID_MODES` before this is reached (bridge.py/
+    organize.py/rundown.py all do); this function trusts its caller.
     """
     result: dict[str, list[dict[str, Any]]] = {
         "relocations": [], "refiled": [], "dead_weight": [], "quick_lookup": [],
     }
+    home_weight_threshold, relocation_weight_threshold = _weight_thresholds(mode)
 
     # Standalone (never-grouped, or already-ungrouped) targets, evaluated
     # first and from a snapshot taken before this call's own grouped-loop
@@ -337,7 +419,7 @@ def maintain_groups(
         weights = _group_weights(conn, profile_id, target_id, now_ms)
         home_weight = weights.get(current_group_id, 0.0)
 
-        if not manually_grouped:
+        if mode == MODE_DEEP_CLEAN or not manually_grouped:
             best_other_group_id = None
             best_other_weight = 0.0
             for group_id, weight in weights.items():
@@ -346,10 +428,10 @@ def maintain_groups(
                 if weight > best_other_weight:
                     best_other_group_id, best_other_weight = group_id, weight
 
-            weak_at_home = home_weight < HOME_WEIGHT_THRESHOLD
+            weak_at_home = home_weight < home_weight_threshold
             strong_elsewhere = (
                 best_other_group_id is not None
-                and best_other_weight >= RELOCATION_WEIGHT_THRESHOLD
+                and best_other_weight >= relocation_weight_threshold
                 and best_other_weight > home_weight
             )
 
@@ -388,10 +470,11 @@ def maintain_groups(
                     result["refiled"].append({"target_id": target_id, "from_group": current_group_id})
                 continue
 
-        # Well-homed (or Tier 0/manually_grouped, which skips
-        # eviction/relocation entirely) -- still eligible for dead-weight
-        # flagging; Tier 0 protects placement, not decay visibility.
-        # (Pinned targets never reach here -- excluded above entirely.)
+        # Well-homed (or, in basic mode only, Tier 0/manually_grouped,
+        # which skips eviction/relocation entirely) -- still eligible for
+        # dead-weight flagging; Tier 0 protects placement, not decay
+        # visibility. (Pinned targets never reach here -- excluded above
+        # entirely, regardless of mode.)
         entry = _dead_weight_entry(conn, profile_id, target_id, domain, now_ms)
         if entry:
             entry["group_id"] = current_group_id

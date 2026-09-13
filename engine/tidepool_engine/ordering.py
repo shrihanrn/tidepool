@@ -14,16 +14,22 @@ Design decision, since §5.6 doesn't spell out how a frozen Tier 0
 position and a live recency ranking coexist: Tier 0 groups keep their
 existing relative order among themselves and always sit ahead of every
 non-Tier-0 group -- their `position` values are never touched by this
-module, full stop. Non-Tier-0 groups are recency-ranked among
-themselves (`last_focused_at` descending; never-focused groups sort
-last, tie-broken by `created_at` for determinism) and packed into
-position values starting right after the highest Tier 0 position. This
-is a simple, defensible reading of "manually positioned groups are
-never auto-reordered" -- not a claim that a freshly-relevant
-engine-created group should be able to outrank an old, stale Tier 0
-group visually. Revisit once there's real usage to judge it against,
-same spirit as every other "starting guess" constant in this engine
-(SWITCH_WINDOW_MS, DEFAULT_HALF_LIFE_DAYS, etc).
+module, full stop, **in basic mode**. Non-Tier-0 groups are
+recency-ranked among themselves (`last_focused_at` descending;
+never-focused groups sort last, tie-broken by `created_at` for
+determinism) and packed into position values starting right after the
+highest Tier 0 position. This is a simple, defensible reading of
+"manually positioned groups are never auto-reordered" -- not a claim
+that a freshly-relevant engine-created group should be able to outrank
+an old, stale Tier 0 group visually. Revisit once there's real usage to
+judge it against, same spirit as every other "starting guess" constant
+in this engine (SWITCH_WINDOW_MS, DEFAULT_HALF_LIFE_DAYS, etc).
+
+**`mode=maintenance.MODE_DEEP_CLEAN` lifts the Tier 0 exemption
+entirely** (CLAUDE.md's recorded deep-clean decision): every group (or,
+below, every app) is treated as reorderable, `manually_positioned`/
+`dock_manually_positioned` included -- "reordering" is explicitly one
+of the things deep clean's opt-in makes fair game.
 
 No separate shuffle-suppression logic is needed beyond this:
 `last_focused_at` only ever moves forward (db.touch_group_last_focused
@@ -48,18 +54,23 @@ from __future__ import annotations
 
 import sqlite3
 
-from . import db
+from . import db, maintenance
 
 
-def compute_group_order(conn: sqlite3.Connection, profile_id: str) -> None:
-    """Recomputes and persists `position` for every non-Tier-0 group.
+def compute_group_order(conn: sqlite3.Connection, profile_id: str, mode: str = maintenance.MODE_BASIC) -> None:
+    """Recomputes and persists `position` for every non-Tier-0 group (or,
+    in deep clean mode, every group -- see the module docstring).
     Idempotent and safe to call on every organize run -- see the module
     docstring for why this doesn't move anything that hasn't changed.
     """
     groups = db.list_groups(conn, profile_id)
 
-    tier0 = [g for g in groups if g["manually_positioned"]]
-    rest = [g for g in groups if not g["manually_positioned"]]
+    if mode == maintenance.MODE_DEEP_CLEAN:
+        tier0 = []
+        rest = groups
+    else:
+        tier0 = [g for g in groups if g["manually_positioned"]]
+        rest = [g for g in groups if not g["manually_positioned"]]
 
     max_tier0_position = max((g["position"] for g in tier0), default=-1)
 
@@ -71,10 +82,11 @@ def compute_group_order(conn: sqlite3.Connection, profile_id: str) -> None:
             db.update_group_position(conn, profile_id, group["id"], new_position)
 
 
-def compute_dock_order(conn: sqlite3.Connection, profile_id: str) -> None:
+def compute_dock_order(conn: sqlite3.Connection, profile_id: str, mode: str = maintenance.MODE_BASIC) -> None:
     """SPEC.md §9.1 -- see the module docstring's "Dock/taskbar
     ordering" section for the reasoning. Recomputes and persists
-    `dock_position` for every non-Tier-0 `app` target.
+    `dock_position` for every non-Tier-0 `app` target (or, in deep clean
+    mode, every app target).
     """
     rows = conn.execute(
         "SELECT id, dock_position, dock_manually_positioned, last_seen FROM targets "
@@ -82,8 +94,12 @@ def compute_dock_order(conn: sqlite3.Connection, profile_id: str) -> None:
         (profile_id,),
     ).fetchall()
 
-    tier0 = [r for r in rows if r[2]]
-    rest = [r for r in rows if not r[2]]
+    if mode == maintenance.MODE_DEEP_CLEAN:
+        tier0 = []
+        rest = rows
+    else:
+        tier0 = [r for r in rows if r[2]]
+        rest = [r for r in rows if not r[2]]
 
     max_tier0_position = max((r[1] for r in tier0), default=-1)
     # last_seen descending, id as a deterministic tiebreak.

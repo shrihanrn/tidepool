@@ -20,6 +20,7 @@ from tidepool_engine.db import (
 from tidepool_engine.graph import reinforce_edge
 from tidepool_engine.maintenance import (
     GROUP_DEAD_MIN_DAYS,
+    MODE_DEEP_CLEAN,
     RELOCATION_WEIGHT_THRESHOLD,
     find_dead_groups,
     maintain_groups,
@@ -196,6 +197,36 @@ def test_rundown_includes_dead_groups_and_dead_tabs(conn):
 
     assert any(g["group_id"] == dead_group for g in rundown["dead_groups"])
     assert any(t["target_id"] == a for t in rundown["dead_tabs"])
+
+
+def test_rundown_previews_deep_clean_without_applying_it(conn):
+    """mode=MODE_DEEP_CLEAN must preview a Tier 0 relocation the rundown
+    would otherwise never report (basic mode never evicts manually_grouped
+    targets), while still never actually moving anything -- dry_run=True
+    is passed through regardless of mode."""
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home", position=0, manually_positioned=True))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+    a = _target(conn, "hash-a")
+    strong_neighbor = _target(conn, "hash-other")
+    set_target_group(conn, "test-profile", a, home_group, manually_grouped=True)  # Tier 0
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 5.0)
+
+    basic = build_rundown(conn, "test-profile", now_ms=1000)
+    assert basic["mode"] == "basic"
+    assert all(e["target_id"] != a for e in basic["evictions"])
+
+    deep_clean = build_rundown(conn, "test-profile", now_ms=1000, mode=MODE_DEEP_CLEAN)
+    assert deep_clean["mode"] == "deep_clean"
+    assert any(e["target_id"] == a for e in deep_clean["evictions"])
+
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id == home_group, "previewing deep clean must never actually apply it"
+
+
+def test_invalid_mode_is_rejected(conn):
+    with pytest.raises(ValueError):
+        build_rundown(conn, "test-profile", now_ms=1000, mode="nonsense")
 
 
 def test_rundown_includes_quit_candidates(conn):

@@ -28,6 +28,22 @@ not organize actions -- this plan does not include or act on them.
 `dock_order` (SPEC.md §9.1) rides along in this same response --
 `migration-python-engine.md`'s original bridge-2 sketch already
 anticipated this field on `organize_plan`, just never implemented it.
+
+**`mode`** (`maintenance.MODE_BASIC` default, or `maintenance.MODE_DEEP_CLEAN`)
+threads through to `maintenance.maintain_groups` and both `ordering.py`
+calls, per CLAUDE.md's recorded deep-clean decision -- narrowing Tier 0
+to pinned-only for this one organize run, and (per later, explicit
+product direction: deep clean should feel like a genuinely bigger
+reorganization, not just "the locked things are now unlocked") scaling
+`maintenance.py`'s weight thresholds down for the whole run too.
+`clustering.py` needs no *mode* awareness of its own -- it only ever
+operates on already-ungrouped targets, so most of deep clean's effect on
+it is indirect (a target `maintain_groups` frees from a manually-grouped
+placement becomes ordinary clustering input) -- but this function does
+pass it a correspondingly scaled-down `min_edge_weight` in deep clean
+mode, same reasoning as the maintenance thresholds: a weaker signal
+should be more willing to form a new group, not just relocate an
+existing one.
 """
 
 from __future__ import annotations
@@ -69,17 +85,31 @@ def _groups_with_members(conn: sqlite3.Connection, profile_id: str) -> list[dict
     ]
 
 
-def build_organize_plan(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, Any]:
-    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms)
+def build_organize_plan(
+    conn: sqlite3.Connection, profile_id: str, now_ms: int, mode: str = maintenance.MODE_BASIC
+) -> dict[str, Any]:
+    if mode not in maintenance.VALID_MODES:
+        raise ValueError(f"unknown organize mode: {mode!r}")
 
-    cluster_proposals = clustering.cluster_ungrouped_targets(conn, profile_id, now_ms)
+    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms, mode=mode)
+
+    # Deep clean scales the clustering threshold down the same way it
+    # scales maintenance's weight thresholds down (maintenance.py's
+    # module docstring) -- a weaker signal should also be more willing
+    # to form a brand-new group out of ungrouped targets, not just
+    # relocate/evict existing placements.
+    min_edge_weight = clustering.MIN_CLUSTER_EDGE_WEIGHT
+    if mode == maintenance.MODE_DEEP_CLEAN:
+        min_edge_weight *= maintenance.DEEP_CLEAN_WEIGHT_SCALE
+    cluster_proposals = clustering.cluster_ungrouped_targets(conn, profile_id, now_ms, min_edge_weight=min_edge_weight)
     clustering.apply_clusters(conn, profile_id, cluster_proposals)
 
-    ordering.compute_group_order(conn, profile_id)
-    ordering.compute_dock_order(conn, profile_id)
+    ordering.compute_group_order(conn, profile_id, mode=mode)
+    ordering.compute_dock_order(conn, profile_id, mode=mode)
 
     return {
         "type": "organize_plan",
+        "mode": mode,
         "groups": _groups_with_members(conn, profile_id),
         # SPEC.md §5.4: "every move made during organize gets reported as
         # a line in the rundown -- nothing happens invisibly." This is

@@ -145,7 +145,7 @@ python -m venv .venv
 pip install -e ".[dev]"
 python -m pytest -v
 ```
-This should end with all tests passing (185, as of this writing). The `.venv`
+This should end with all tests passing (197, as of this writing). The `.venv`
 step only needs to happen once — `.venv\Scripts\activate` is what you run
 each new terminal session before working in `engine/`.
 

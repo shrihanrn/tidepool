@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, ledger, observations, organize, rules, rundown, scoring, sessions
+from . import db, graph, hashing, ledger, maintenance, observations, organize, rules, rundown, scoring, sessions
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -231,10 +231,16 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
         return rules.record_correction(conn, profile_id, message)
 
     if msg_type == "request_organize":
-        return organize.build_organize_plan(conn, profile_id, db.now_ms())
+        mode = message.get("mode", maintenance.MODE_BASIC)
+        if mode not in maintenance.VALID_MODES:
+            return {"type": "error", "message": f"unknown organize mode: {mode!r}"}
+        return organize.build_organize_plan(conn, profile_id, db.now_ms(), mode=mode)
 
     if msg_type == "request_rundown":
-        return rundown.build_rundown(conn, profile_id, db.now_ms())
+        mode = message.get("mode", maintenance.MODE_BASIC)
+        if mode not in maintenance.VALID_MODES:
+            return {"type": "error", "message": f"unknown organize mode: {mode!r}"}
+        return rundown.build_rundown(conn, profile_id, db.now_ms(), mode=mode)
 
     if msg_type == "request_sessions":
         return {"type": "session_list", "sessions": sessions.list_sessions(conn, profile_id)}

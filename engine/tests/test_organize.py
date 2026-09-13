@@ -17,7 +17,7 @@ from tidepool_engine.db import (
     upsert_target,
 )
 from tidepool_engine.graph import reinforce_edge
-from tidepool_engine.maintenance import RELOCATION_WEIGHT_THRESHOLD
+from tidepool_engine.maintenance import MODE_DEEP_CLEAN, RELOCATION_WEIGHT_THRESHOLD
 from tidepool_engine.organize import build_organize_plan
 
 
@@ -37,9 +37,15 @@ def _target(conn, url_hash, title="Example", domain="example.com"):
 def test_plan_has_the_expected_top_level_shape(conn):
     plan = build_organize_plan(conn, "test-profile", now_ms=1000)
     assert plan["type"] == "organize_plan"
+    assert plan["mode"] == "basic"
     assert plan["groups"] == []
     assert plan["evictions"] == []
     assert plan["dock_order"] == []
+
+
+def test_invalid_mode_is_rejected(conn):
+    with pytest.raises(ValueError):
+        build_organize_plan(conn, "test-profile", now_ms=1000, mode="nonsense")
 
 
 def test_dock_order_reflects_recency(conn):
@@ -83,6 +89,24 @@ def test_ungrouped_cluster_becomes_a_new_group_in_the_plan(conn):
     assert set(new_group["target_ids"]) == {a, b}
 
 
+def test_deep_clean_mode_clusters_a_weaker_signal_basic_mode_would_leave_ungrouped(conn):
+    """Explicit product direction: deep clean should also be more
+    willing to form brand-new groups out of weakly-connected ungrouped
+    targets, not just relocate existing placements. An edge weight of
+    0.7 sits between the two modes' clustering thresholds (basic 1.0,
+    deep clean 0.5, per DEEP_CLEAN_WEIGHT_SCALE)."""
+    a = _target(conn, "hash-a", title="Weak Signal", domain="alpha.com")
+    b = _target(conn, "hash-b", title="Different Words", domain="zephyr.org")
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=0.7)
+
+    basic_plan = build_organize_plan(conn, "test-profile", now_ms=1000)
+    assert basic_plan["groups"] == [], "basic mode must not cluster this sub-threshold pair"
+
+    deep_clean_plan = build_organize_plan(conn, "test-profile", now_ms=1000, mode=MODE_DEEP_CLEAN)
+    assert len(deep_clean_plan["groups"]) == 1
+    assert set(deep_clean_plan["groups"][0]["target_ids"]) == {a, b}
+
+
 def test_tier0_group_is_never_relocated_or_reordered_out_of_place(conn):
     tier0_group = create_group(conn, "test-profile", GroupInput(name="Pinned", position=0, manually_positioned=True))
     a = _target(conn, "hash-a")
@@ -98,6 +122,23 @@ def test_tier0_group_is_never_relocated_or_reordered_out_of_place(conn):
     assert pinned_plan_group["position"] == 0
     assert a in pinned_plan_group["target_ids"]
     assert all(e["target_id"] != a for e in plan["evictions"])
+
+
+def test_deep_clean_mode_relocates_a_tier0_group_member(conn):
+    """End-to-end counterpart to test_tier0_group_is_never_relocated_out_of_place
+    above -- with mode=MODE_DEEP_CLEAN, the same Tier 0 tab must relocate."""
+    tier0_group = create_group(conn, "test-profile", GroupInput(name="Pinned", position=0, manually_positioned=True))
+    a = _target(conn, "hash-a")
+    strong_neighbor = _target(conn, "hash-other")
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+    set_target_group(conn, "test-profile", a, tier0_group, manually_grouped=True)
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 5.0)
+
+    plan = build_organize_plan(conn, "test-profile", now_ms=1000, mode=MODE_DEEP_CLEAN)
+
+    assert plan["mode"] == "deep_clean"
+    assert any(e["target_id"] == a and e["to_group"] == other_group for e in plan["evictions"])
 
 
 def test_refiled_target_from_maintenance_is_picked_up_by_clustering_in_the_same_run(conn):

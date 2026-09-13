@@ -20,6 +20,7 @@ from tidepool_engine.maintenance import (
     HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS,
     HEAVILY_USED_VISIT_THRESHOLD,
     HOME_WEIGHT_THRESHOLD,
+    MODE_DEEP_CLEAN,
     QUICK_LOOKUP_MAX_VISITS,
     RELOCATION_WEIGHT_THRESHOLD,
     maintain_groups,
@@ -188,6 +189,33 @@ def test_weak_at_home_strong_elsewhere_relocates(conn):
     assert manually_grouped == 0
 
 
+def test_deep_clean_mode_relocates_an_ordinary_tab_on_borderline_signal_basic_would_leave_alone(conn):
+    """Explicit product direction: deep clean should feel like a bigger
+    reorganization even for targets that were never Tier 0 to begin with
+    -- not just "the locked things are now unlocked." home_weight (1.5)
+    sits between the two modes' home thresholds (basic 1.0, deep clean
+    2.0) and best_other_weight (1.8) sits between the two modes'
+    relocation thresholds (basic 2.0, deep clean 1.0), so basic mode
+    must leave `a` alone while deep clean relocates it."""
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+
+    a = _target(conn, "hash-a")
+    home_buddy = _target(conn, "hash-home-buddy")
+    strong_neighbor = _target(conn, "hash-other")
+    set_target_group(conn, "test-profile", a, home_group, manually_grouped=False)
+    set_target_group(conn, "test-profile", home_buddy, home_group, manually_grouped=False)
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, home_buddy, ts=1000, weight_delta=1.5)
+    reinforce_edge(conn, "test-profile", a, strong_neighbor, ts=1000, weight_delta=1.8)
+
+    basic_result = maintain_groups(conn, "test-profile", now_ms=1000, dry_run=True)
+    assert all(r["target_id"] != a for r in basic_result["relocations"]), "basic mode must leave this borderline case alone"
+
+    deep_clean_result = maintain_groups(conn, "test-profile", now_ms=1000, mode=MODE_DEEP_CLEAN)
+    assert any(r["target_id"] == a and r["to_group"] == other_group for r in deep_clean_result["relocations"])
+
+
 def test_tier0_tab_is_never_evicted_even_with_strong_signal_elsewhere(conn):
     home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
     other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
@@ -208,6 +236,27 @@ def test_tier0_tab_is_never_evicted_even_with_strong_signal_elsewhere(conn):
 
     stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
     assert stored_group_id == home_group, "Tier 0 placement must never be overridden, regardless of graph signal"
+
+
+def test_deep_clean_mode_relocates_a_tier0_tab_with_strong_signal_elsewhere(conn):
+    """CLAUDE.md's recorded deep-clean decision: manually_grouped is fair
+    game once the user opts into deep clean, unlike basic mode (the
+    preceding test, which this mirrors)."""
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+
+    a = _target(conn, "hash-a")
+    strong_neighbor = _target(conn, "hash-other")
+    set_target_group(conn, "test-profile", a, home_group, manually_grouped=True)  # Tier 0
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(conn, "test-profile", a, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 5.0)
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=30_000)
+
+    result = maintain_groups(conn, "test-profile", now_ms=2000, mode=MODE_DEEP_CLEAN)
+    assert any(r["target_id"] == a and r["to_group"] == other_group for r in result["relocations"])
+
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
+    assert stored_group_id == other_group, "deep clean must let a Tier 0 tab relocate on strong graph signal"
 
 
 def test_pinned_tab_is_never_evicted_and_never_flagged_dead_weight(conn):
@@ -231,6 +280,33 @@ def test_pinned_tab_is_never_evicted_and_never_flagged_dead_weight(conn):
 
     now = int(DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
     result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert all(r["target_id"] != pinned for r in result["relocations"])
+    assert all(d["target_id"] != pinned for d in result["dead_weight"])
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (pinned,)).fetchone()[0]
+    assert stored_group_id == home_group
+
+
+def test_pinned_tab_is_still_exempt_even_in_deep_clean_mode(conn):
+    """Deep clean narrows Tier 0 to pinned-only -- it must never widen
+    the pinned exemption itself. Same setup as the test above, just run
+    with mode=MODE_DEEP_CLEAN."""
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+
+    pinned = upsert_target(
+        conn, "test-profile", TargetInput(kind="tab", title="Pinned", url_hash="hash-pinned", pinned=True)
+    )
+    strong_neighbor = _target(conn, "hash-other")
+    set_target_group(conn, "test-profile", pinned, home_group, manually_grouped=False)
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(
+        conn, "test-profile", pinned, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 5.0
+    )
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, pinned))
+
+    now = int(DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
+    result = maintain_groups(conn, "test-profile", now_ms=now, mode=MODE_DEEP_CLEAN)
 
     assert all(r["target_id"] != pinned for r in result["relocations"])
     assert all(d["target_id"] != pinned for d in result["dead_weight"])

@@ -119,10 +119,12 @@ on this track:
   there's no mechanism yet for the engine to push an unprompted message
   to a connected client. Needs solving before real OS notifications
   (not just the in-app queue) can work at all.
-- Deep clean mode (recorded decision, zero implementation).
 - Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
   scope, tabled but not deferred — see the correction recorded earlier
   in this file).
+
+(Deep clean mode is also done now, since this section was last
+written — see Current status/Next steps for the implementation.)
 
 **UI (founder, personally, not a Claude-paired track):** three panels,
 onboarding/permissions flow (this is also where the §9.1 quit-allowlist
@@ -380,13 +382,13 @@ implemented, not this ordering:
    (§5.2, §5.3), Tier 0 bootstrap, Tier 1 (corrections-become-rules and
    the domain-rule gap-filler), clustering ungrouped tabs into new named
    groups (Tier 2/3), group maintenance (§5.4 — eviction, relocation,
-   dead-weight), group/dock ordering (§5.6, §9.1), and observations (§8.2
-   reopen-bookmark, §8.3 context-split) are all **done** —
-   `engine/tidepool_engine/graph.py`, `scoring.py`, `rules.py`,
-   `clustering.py`, `maintenance.py`, `ordering.py`, `observations.py`.
-   Deep clean mode and real embeddings-based content analysis (§5.1 Tier
-   2's v1 scope) are the two remaining open items in this step — see
-   Current status/Next steps below for specifics.
+   dead-weight), group/dock ordering (§5.6, §9.1), observations (§8.2
+   reopen-bookmark, §8.3 context-split), and the basic/deep-clean organize
+   mode split are all **done** — `engine/tidepool_engine/graph.py`,
+   `scoring.py`, `rules.py`, `clustering.py`, `maintenance.py`,
+   `ordering.py`, `observations.py`. Real embeddings-based content
+   analysis (§5.1 Tier 2's v1 scope) is the one remaining open item in
+   this step — see Current status/Next steps below for specifics.
 4. **Actions**: grouping/ungrouping execution and correction-message
    triggers are **done**, on the extension side (`extension/background.js`,
    Mukil's Lane 2 — see "Extension-side execution" below). Dock reordering
@@ -569,27 +571,28 @@ when the corresponding code actually gets written. Two are now done:
   "low-scoring/single-visit" are intentionally undecided — pick something
   simple when this gets built, tune later, same as `SWITCH_WINDOW_MS` and
   `DEFAULT_HALF_LIFE_DAYS`.
-- **Two organize modes are planned: basic (default) and an opt-in "deep
-  clean." Deferred entirely — do not build either the mode split or deep
-  clean's behavior until basic organize is complete and working.**
-  Recorded now so the eventual design is settled before anyone picks it
-  up: in basic mode, Tier 0 is what every table/module built so far
-  already treats it as — absolute, never overridden by anything. **In
-  deep clean specifically, that boundary narrows: only pinned tabs stay
-  untouchable. Every other Tier 0 signal (manually_grouped,
-  manually_positioned, manually_colored — i.e. groups and placements the
-  user made by hand, previously described everywhere in this file as
-  "never overridden by anything, ever") becomes fair game for
-  reorganizing, renaming, and reordering once the user has explicitly
-  opted into deep clean.** This is a real, deliberate narrowing of a rule
-  stated as absolute earlier in this document and in `SPEC.md` §5.1 — it
-  only applies to deep clean, never to basic/default organize, and it
-  only takes effect through an explicit opt-in, not silently. Closing
-  anything still stays consent-gated via the rundown in both modes; deep
-  clean is about more thorough placement/naming/ordering, not more
-  autonomous deletion — the two-button trust model (`SPEC.md`'s
-  organize=reversible / clear=only-destructive split) is unaffected by
-  any of this.
+- **Two organize modes — basic (default) and an opt-in "deep clean" —
+  are done.** In basic mode, Tier 0 is what every table/module already
+  treated it as before this — absolute, never overridden by anything.
+  **In deep clean specifically, that boundary narrows: only pinned tabs
+  stay untouchable.** Every other Tier 0 signal (`manually_grouped`,
+  `manually_positioned`, `dock_manually_positioned` — groups and
+  placements the user made by hand, previously described everywhere in
+  this file as "never overridden by anything, ever") becomes fair game
+  for reorganizing and reordering once the user has explicitly opted
+  into deep clean. This is a real, deliberate narrowing of a rule stated
+  as absolute earlier in this document and in `SPEC.md` §5.1 — it only
+  applies to deep clean, never to basic/default organize, and it only
+  takes effect through an explicit opt-in (a `mode` field on
+  `request_organize`/`request_rundown`, defaulting to `"basic"` — there's
+  no UI toggle for it yet, same as everything else waiting on the UI
+  track), not silently. Closing anything still stays consent-gated via
+  the rundown in both modes; deep clean is about more thorough
+  placement/ordering, not more autonomous deletion — the two-button
+  trust model (`SPEC.md`'s organize=reversible / clear=only-destructive
+  split) is unaffected by any of this. See Current status below for the
+  implementation and its one deliberately-scoped-down piece
+  ("renaming"/recoloring).
 
 ## Current status
 
@@ -1125,6 +1128,88 @@ unlike the reopen-bookmark flow's `bookmarked` flag. Runs in the same
 hourly `_observations_loop` as the reopen-bookmark detection. 9 new
 tests (178 total, all passing).
 
+**Deep clean mode is done.** `maintenance.MODE_BASIC`/`MODE_DEEP_CLEAN`
+(plain strings, since `mode` crosses the bridge-2 wire as JSON) thread
+through `maintain_groups`, `ordering.compute_group_order`, and
+`ordering.compute_dock_order`. In `maintain_groups`, the `if not
+manually_grouped:` gate that protects Tier 0 tabs from
+eviction/relocation/refiling becomes `if mode == MODE_DEEP_CLEAN or not
+manually_grouped:` — the pinned check above it is untouched and runs
+unconditionally, since SPEC.md gives pinned no decay-visibility-style
+carve-out in either mode. Both `ordering.py` functions get the same
+treatment: in deep clean, `tier0 = []` and every group/app goes through
+the ordinary recency-sort path, instead of being split out and kept
+permanently ahead of everything else. `organize.build_organize_plan`
+and `rundown.build_rundown` both take `mode` (validated against
+`maintenance.VALID_MODES`, raising `ValueError` on anything else — this
+surfaces as a real `{"type": "error"}` response once it crosses
+`bridge.py`'s `request_organize`/`request_rundown` handling, which reads
+an optional `"mode"` field off the message and defaults to `"basic"`
+when absent) and both echo `mode` back in their response so a client can
+confirm what actually ran. `rundown.py`'s pass-through matters
+specifically because it's the read-only preview: a client can show "if
+you ran deep clean right now, here's what would move" without ever
+applying it, same `dry_run=True` guarantee basic mode already had.
+
+**Retuned immediately after, from explicit product direction, before
+this was ever used for real**: lifting the Tier 0 gate alone under-
+delivers on what deep clean is actually *for* — a user who feels like
+*nothing* about their current organization is right, opting in
+expecting a visibly bigger reorganization, not just "the handful of
+locked things are now unlocked." An ordinary, never-Tier-0 tab already
+goes through eviction/relocation in *both* modes, so if its weights sit
+just short of `HOME_WEIGHT_THRESHOLD`/`RELOCATION_WEIGHT_THRESHOLD`,
+basic mode already leaves it alone regardless of the Tier 0 question —
+deep clean needed to be more willing to act on that same borderline
+signal too, not just on Tier 0 overrides. `maintenance._weight_thresholds`
+does this: `DEEP_CLEAN_WEIGHT_SCALE` (0.5, a deliberate middle setting,
+not the most aggressive value that would still work — "a medium amount
+further... not too too far," per the exact framing given) is applied in
+*opposite* directions to the two comparisons, since they're opposite
+comparisons — `HOME_WEIGHT_THRESHOLD` is **divided** by the scale
+(raising the "well-homed enough to leave alone" bar makes weak-at-home
+trigger more readily), `RELOCATION_WEIGHT_THRESHOLD` is **multiplied**
+by it (lowering the "strong enough elsewhere" bar makes relocation
+trigger more readily). Getting the direction backwards (scaling both
+down uniformly, the first attempt) would have made deep clean *less*
+aggressive than basic, not more — caught before it shipped, by working
+through what each comparison actually needs to become easier to
+satisfy, not just applying one constant symmetrically because it looked
+consistent. `organize.build_organize_plan` applies the matching
+lower-the-bar treatment to `clustering.py`'s `MIN_CLUSTER_EDGE_WEIGHT`
+(multiplied by the same scale) so clustering is also more willing to
+form a brand-new group out of weakly-connected ungrouped targets, not
+just relocate/evict existing placements — `clustering.py` itself needed
+no code changes, since `cluster_ungrouped_targets` already accepted an
+overridable `min_edge_weight` parameter. Closing/dead-weight visibility
+is completely untouched by any of this — only placement/ordering/
+clustering aggressiveness, consistent with the original recorded
+decision that deep clean never becomes more autonomous about deletion.
+
+**Deliberately narrower than the original recorded decision's literal
+wording, and worth flagging rather than quietly shipping a partial
+version:** that decision described `manually_colored` becoming fair
+game for "renaming" in deep clean, alongside `manually_grouped`/
+`manually_positioned`. Nothing in this engine, in either mode, actively
+renames or recolors an existing group — `clustering.py`'s naming/coloring
+only ever fires when creating a brand-new group, never as an edit to
+one that already exists. So "renaming becomes fair game" is only true
+as an *emergent* effect here: if deep clean empties out a hand-named
+Tier 0 group by relocating/evicting all of its members, and clustering
+later re-forms some of those same targets into a new cluster, that new
+group gets an engine-chosen name/color — the user's original group
+name isn't preserved, but nothing here reaches into the old group row
+and edits it directly either. Revisit if a real "rename/recolor an
+existing group in place" mechanism ever gets built for another reason;
+it wasn't invented from scratch just to satisfy this one clause. 12 new
+tests (197 total, all passing) — including two that specifically prove
+the "more aggressive on ordinary, non-Tier-0 signal" behavior above:
+a plain (never-manually-grouped) tab whose weights sit between the two
+modes' now-different thresholds gets left alone in basic mode and
+relocated in deep clean, and an ungrouped pair whose combined edge
+weight sits between the two modes' clustering thresholds gets left
+ungrouped in basic mode and clustered in deep clean.
+
 **Still not started**: §8.1 (resource cost — blocked on app-side
 sensors sending real process data, same gap as `rundown.py`'s
 `resource_cost`) and the notification-delivery/rate-limiting layer
@@ -1256,22 +1341,18 @@ accurate — no edits needed.
 
 ### Next steps (engine track), in order
 
-`dock_order`/quit-candidate work, the learned-about-you ledger, and
-context-split detection (previously top of this list) are all done —
-see above.
+`dock_order`/quit-candidate work, the learned-about-you ledger,
+context-split detection, and deep clean mode (previously top of this
+list) are all done — see above.
 
-1. **Deep clean mode** — recorded decision (see above), zero
-   implementation. No longer blocked (`request_organize`/
-   `request_rundown` are both stable now, which was the explicit gate).
-2. **Notification delivery** — bigger and riskier than the above: a
-   real, unsolved architecture gap underneath it (bridge 2's server
-   only ever responds to a request on the same connection; no
-   mechanism yet for the engine to push an unprompted message to a
-   connected client).
-3. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
+1. **Notification delivery** — a real, unsolved architecture gap
+   underneath it (bridge 2's server only ever responds to a request on
+   the same connection; no mechanism yet for the engine to push an
+   unprompted message to a connected client).
+2. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
    neither sensor sends real memory/CPU data, and that capability isn't
    in either cofounder's current task list. Parked until that changes.
-4. **The empty-group question, downgraded but not fully closed** — Lane
+3. **The empty-group question, downgraded but not fully closed** — Lane
    2's `organize_plan` execution (see "Extension-side execution" below)
    resolved the user-facing half: Chrome has no concept of an empty tab
    group, so a plan group with no members just has nothing to create or
@@ -1279,13 +1360,13 @@ see above.
    deleted, though — a real, still-open data-hygiene question (does a
    long-empty engine-side row ever get cleaned up), just no longer
    blocking anything visible.
-5. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+4. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
    for v1 per SPEC.md, both blocked on accessibility-API work in the
    app-side sensors (not the engine track itself) that doesn't exist
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-6. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+5. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity
    entry above). Title/domain matching is a deliberate interim stand-in,

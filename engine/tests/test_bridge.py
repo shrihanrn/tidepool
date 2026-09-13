@@ -191,6 +191,57 @@ async def test_two_sequential_focus_events_populate_the_graph():
 
 
 @pytest.mark.asyncio
+async def test_request_organize_rejects_an_unknown_mode():
+    conn = sqlite3.connect(":memory:")
+    conn.isolation_level = None
+    conn.execute("PRAGMA foreign_keys = ON")
+    migrate(conn, "test-profile")
+
+    server = await asyncio.start_server(
+        lambda r, w: bridge._handle_client(conn, "test-profile", r, w), host="127.0.0.1", port=0
+    )
+    port = server.sockets[0].getsockname()[1]
+
+    async with server:
+        serve_task = asyncio.create_task(server.serve_forever())
+        try:
+            response = await _send_and_receive(port, {"type": "request_organize", "mode": "nonsense"})
+            assert response["type"] == "error"
+            response = await _send_and_receive(port, {"type": "request_rundown", "mode": "nonsense"})
+            assert response["type"] == "error"
+        finally:
+            serve_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await serve_task
+
+
+@pytest.mark.asyncio
+async def test_request_organize_honors_an_explicit_deep_clean_mode():
+    conn = sqlite3.connect(":memory:")
+    conn.isolation_level = None
+    conn.execute("PRAGMA foreign_keys = ON")
+    migrate(conn, "test-profile")
+
+    server = await asyncio.start_server(
+        lambda r, w: bridge._handle_client(conn, "test-profile", r, w), host="127.0.0.1", port=0
+    )
+    port = server.sockets[0].getsockname()[1]
+
+    async with server:
+        serve_task = asyncio.create_task(server.serve_forever())
+        try:
+            default_mode = await _send_and_receive(port, {"type": "request_organize"})
+            assert default_mode["mode"] == "basic"
+
+            deep_clean = await _send_and_receive(port, {"type": "request_organize", "mode": "deep_clean"})
+            assert deep_clean["mode"] == "deep_clean"
+        finally:
+            serve_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await serve_task
+
+
+@pytest.mark.asyncio
 async def test_an_unexpected_handler_exception_returns_an_error_not_a_dead_connection(monkeypatch):
     """Regression guard from a full review pass: an unguarded exception
     anywhere inside handle_message used to propagate out of

@@ -32,6 +32,16 @@ stats), so there is nothing honest to report yet.
 -- idle, allowlisted apps. Read-only, same as everything else here; in
 practice this returns `[]` until the allowlist picker (UI, not built)
 lets a user actually mark an app quittable.
+
+**`mode`** (`maintenance.MODE_BASIC` default, or `maintenance.MODE_DEEP_CLEAN`)
+passes straight through to the `dry_run=True` `maintain_groups` call, so
+this previews what deep clean *would* do without ever applying it --
+same "one detection path, two callers" guarantee as basic mode, just
+with Tier 0 narrowed to pinned-only for the preview. `find_dead_groups`/
+`find_quit_candidates` are unaffected by mode: closure visibility is a
+decay-tracking concern, not a placement one, and CLAUDE.md's recorded
+decision is explicit that deep clean only widens placement/naming/
+ordering, never closure.
 """
 
 from __future__ import annotations
@@ -42,13 +52,17 @@ from typing import Any
 from . import maintenance
 
 
-def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, Any]:
-    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms, dry_run=True)
+def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int, mode: str = maintenance.MODE_BASIC) -> dict[str, Any]:
+    if mode not in maintenance.VALID_MODES:
+        raise ValueError(f"unknown organize mode: {mode!r}")
+
+    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms, dry_run=True, mode=mode)
     dead_groups = maintenance.find_dead_groups(conn, profile_id, now_ms)
     quit_candidates = maintenance.find_quit_candidates(conn, profile_id, now_ms)
 
     return {
         "type": "rundown",
+        "mode": mode,
         "dead_groups": dead_groups,
         "dead_tabs": maintenance_result["dead_weight"],
         "quick_lookup": maintenance_result["quick_lookup"],

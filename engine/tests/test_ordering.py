@@ -15,6 +15,7 @@ from tidepool_engine.db import (
     touch_group_last_focused,
     upsert_target,
 )
+from tidepool_engine.maintenance import MODE_DEEP_CLEAN
 from tidepool_engine.ordering import compute_dock_order, compute_group_order, dock_order
 
 
@@ -112,6 +113,22 @@ def test_out_of_order_focus_event_never_moves_last_focused_at_backwards(conn):
     assert positions["A"] < positions["B"], "A's real last_focused_at (5000) must win over the stale, out-of-order event"
 
 
+def test_deep_clean_mode_reorders_a_tier0_group(conn):
+    """CLAUDE.md's recorded deep-clean decision: manually_positioned is
+    fair game once the user opts into deep clean, unlike basic mode
+    (test_tier0_group_position_is_never_touched above)."""
+    tier0 = create_group(
+        conn, "test-profile", GroupInput(name="Pinned", position=0, manually_positioned=True)
+    )
+    engine_group = create_group(conn, "test-profile", GroupInput(name="Engine"))
+    touch_group_last_focused(conn, "test-profile", engine_group, ts=9999)
+
+    compute_group_order(conn, "test-profile", mode=MODE_DEEP_CLEAN)
+
+    positions = _positions(conn)
+    assert positions["Engine"] < positions["Pinned"], "deep clean must let a more-recent group outrank a Tier 0 one"
+
+
 def test_real_focus_event_through_handle_event_bumps_group_last_focused_at(conn):
     """End-to-end check that bridge.handle_event's wiring (added alongside
     ordering.py) actually populates last_focused_at from a real event,
@@ -186,6 +203,19 @@ def test_non_tier0_apps_are_packed_after_tier0_apps(conn):
 
     order = dock_order(conn, "test-profile")
     assert order[1] == recent
+
+
+def test_deep_clean_mode_reorders_a_tier0_app(conn):
+    tier0 = _app(conn, "com.example.pinned", last_seen=1000)
+    conn.execute(
+        "UPDATE targets SET dock_position = 0, dock_manually_positioned = 1 WHERE id = ?", (tier0,)
+    )
+    recent = _app(conn, "com.example.recent", last_seen=9999)
+
+    compute_dock_order(conn, "test-profile", mode=MODE_DEEP_CLEAN)
+
+    order = dock_order(conn, "test-profile")
+    assert order[0] == recent, "deep clean must let a more-recently-used app outrank a Tier 0 one"
 
 
 def test_only_app_targets_are_ordered_not_tabs_or_files(conn):
