@@ -1023,23 +1023,46 @@ delivery would need.
 
 ### Next steps (engine track), in order
 
-1. **The rest of observations (§8)** — §8.1 resource cost, §8.3
-   context-split detection, §8.4 the learned-about-you ledger, and the
-   notification-delivery layer (including the bridge-2 server-push gap
-   noted above). §8.2 (reopen→bookmark) is done; see above.
-2. **Deep clean mode** — recorded decision (see above), zero
-   implementation, deliberately deferred until basic organize
-   (`request_organize`/`request_rundown`, both now wired) is fully
-   working end-to-end.
-3. **Decide the empty-group question above** before the extension is
+Reordered against the previous version of this list: `dock_order`/
+quit-candidate work moved to the top because it now unblocks Saarang's
+and Mukil's next tasks (taskbar/Dock reordering, allowlisted quit
+execution — see "Remaining v1 work division" above), not just our own.
+
+1. **`dock_order` + quit-candidate identification** — new, not
+   previously listed. Recency-based ordering for `app`-kind targets
+   (same spirit as `ordering.py`'s group ordering) plus an idle/
+   allowlisted/low-scoring-app check (same shape as `maintenance.py`'s
+   dead-weight detection). Sensor cofounders can build the OS-mechanical
+   reordering/quit capability without this, but it stays synthetic
+   until this lands.
+2. **§8.4 the learned-about-you ledger** — no blockers. SPEC.md calls
+   it "the single most persuasive artifact in the product"; mostly a
+   read/aggregation job over rule/correction state already built
+   (`rules.py`'s domain rules and closure preferences, Tier 0 flags).
+3. **§8.3 context-split detection** — no blockers, reuses
+   `clustering.py`'s connected-components approach (finding two dense,
+   near-disconnected clusters instead of merging small ones).
+4. **Deep clean mode** — recorded decision (see above), zero
+   implementation. No longer blocked (`request_organize`/
+   `request_rundown` are both stable now, which was the explicit gate)
+   but lower urgency than 2-3 above.
+5. **Notification delivery** — bigger and riskier than the above: a
+   real, unsolved architecture gap underneath it (bridge 2's server
+   only ever responds to a request on the same connection; no
+   mechanism yet for the engine to push an unprompted message to a
+   connected client).
+6. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
+   neither sensor sends real memory/CPU data, and that capability isn't
+   in either cofounder's current task list. Parked until that changes.
+7. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
-4. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+8. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
    for v1 per SPEC.md, both blocked on accessibility-API work in the
    app-side sensors (not the engine track itself) that doesn't exist
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-5. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+9. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity
    entry above). Title/domain matching is a deliberate interim stand-in,
