@@ -623,18 +623,45 @@ one request per response) — a deliberate duplicate of the one in
 `native_host.rs` rather than a shared module, since that file wasn't
 touched for this. Windows has no real "bundle ID" concept, so the
 target's `app_bundle_id` field (SPEC.md §4.1 — really just a natural-key
-string, not literally an Apple bundle ID) holds the process's absolute
-exe path instead.
+string per §4.1, not literally an Apple bundle ID) holds either the
+process's absolute exe path or, for packaged apps, `"aumid:<AppUserModelId>"`
+— see the UWP identity section right below for why it's not always the
+plain exe path.
 
-**Known limitation, not yet solved**: modern UWP apps (Calculator
-included) run hosted inside a shared `ApplicationFrameHost.exe` process,
-so `GetForegroundWindow` resolves to that host, not the app itself —
-every hosted UWP app currently shows up with the same
-`app_bundle_id`. Traditional Win32 apps (Notepad, Chrome, Explorer,
-Tidepool itself) are unaffected. Verified working end-to-end: engine
-running standalone, the built app spawned, real focus switches across
-Explorer/Chrome/Notepad/Calculator produced real `app`-kind rows with
-correct titles and durations in `events`/`targets`.
+**UWP apps get their own real identity, not the shared host's.** Modern
+UWP apps (Calculator, Mail, some Settings pages) don't run as their own
+top-level window — Windows hosts them inside a shared
+`ApplicationFrameHost.exe` wrapper process, so naively resolving the
+foreground window's owning process gives every hosted app the *same*
+`app_bundle_id` (`ApplicationFrameHost.exe`), making them
+indistinguishable from each other in the data. Fixed by
+`resolve_hosted_pid` + `app_user_model_id` in `app_sensor.rs`: when the
+foreground window belongs to the frame host, `EnumChildWindows` finds
+the real hosted app's window (a direct child, owned by a different
+process — normally exactly one per frame), and `GetApplicationUserModelId`
+on *that* process gets its AppUserModelId, a stable per-package identity
+Windows itself assigns (e.g. `Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`)
+— used in preference to the exe path even for a non-hosted packaged
+process, since it's more durable than an exe path that embeds a version
+number under `WindowsApps` and changes on every app update. An ordinary
+Win32 process (Notepad, Chrome, Explorer, Tidepool itself) has no AUMID
+at all, so this path is a no-op for them — falls straight back to the
+plain exe path exactly as before.
+
+Verified live: Calculator now logs as
+`aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App` and Settings as
+`aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel`
+— genuinely distinct identities where both used to collapse into
+`ApplicationFrameHost.exe`. **Known caveat, not yet mitigated**: right
+after a UWP app launches, there's a brief window where the frame host
+already has foreground focus but the real hosted child window doesn't
+exist yet — `resolve_hosted_pid` finds nothing to swap in, so that
+sliver of time still logs under the shared `ApplicationFrameHost.exe`
+identity before the next foreground event (once the child appears)
+corrects it. Observed directly in testing (a first ~20s Calculator
+event under the frame host's identity, then a follow-up event under the
+correct AUMID) — harmless for steady-state usage, but worth knowing if
+early UWP-launch data looks misattributed.
 
 **Tab-like signal from title changes, without the extension.** Real
 per-tab tracking (URL, distinct target identity, per SPEC.md §4.1) needs

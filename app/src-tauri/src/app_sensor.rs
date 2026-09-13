@@ -32,7 +32,8 @@ use std::cell::RefCell;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM};
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -40,11 +41,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, SetTimer,
-    TranslateMessage, CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
+    DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
+    SetTimer, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
     WINEVENT_OUTOFCONTEXT,
 };
-use windows::core::PWSTR;
+use windows::core::{BOOL, PWSTR};
 
 // Must match tidepool_engine.bridge.HOST/PORT exactly -- same duplication
 // native_host.rs already carries, for the same reason (no shared config
@@ -108,10 +109,13 @@ impl EngineClient {
 struct AppIdentity {
     // Windows has no real "bundle ID" the way macOS does -- the engine's
     // `app_bundle_id` field is really just a natural-key string per
-    // SPEC.md §4.1, so the process's absolute executable path fills that
-    // role here (stable per-install, unlike a bare process name which
-    // could collide across unrelated apps).
-    exe_path: String,
+    // SPEC.md §4.1. For an ordinary Win32 app this is its absolute
+    // executable path (stable per-install, unlike a bare process name,
+    // which could collide across unrelated apps). For a packaged
+    // UWP/MSIX app it's `"aumid:<AppUserModelId>"` instead -- see
+    // `app_user_model_id`/`resolve_hosted_pid` below for why plain exe
+    // paths don't work for this class of app.
+    identity: String,
     title: String,
 }
 
@@ -165,23 +169,23 @@ fn is_browser_exe(exe_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The process behind the OS-level foreground window right now, and its
-/// window title. None if there's no foreground window or the process
-/// couldn't be queried (e.g. a protected system process) -- skip that
-/// tick rather than guessing at an identity.
-fn foreground_app() -> Option<AppIdentity> {
+/// Whether `exe_path` is the shared UWP host process (see
+/// `resolve_hosted_pid` below) -- matched the same way `is_browser_exe`
+/// matches browsers, on file name only.
+fn is_frame_host_exe(exe_path: &str) -> bool {
+    exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .map(|file_name| file_name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+        .unwrap_or(false)
+}
+
+/// The absolute executable path for a running process, or None if it
+/// can't be queried (e.g. a protected system process, or the process
+/// exited between `GetWindowThreadProcessId` and here) -- skip that tick
+/// rather than guessing at an identity.
+fn process_exe_path(pid: u32) -> Option<String> {
     unsafe {
-        let hwnd: HWND = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return None;
-        }
-
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
-        if pid == 0 {
-            return None;
-        }
-
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut path_buf = [0u16; 1024];
         let mut size = path_buf.len() as u32;
@@ -189,12 +193,118 @@ fn foreground_app() -> Option<AppIdentity> {
             QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path_buf.as_mut_ptr()), &mut size);
         let _ = CloseHandle(process);
         queried.ok()?;
-        let exe_path = String::from_utf16_lossy(&path_buf[..size as usize]);
-
-        let title = window_title(hwnd).unwrap_or_else(|| exe_path.clone());
-
-        Some(AppIdentity { exe_path, title })
+        Some(String::from_utf16_lossy(&path_buf[..size as usize]))
     }
+}
+
+/// The AppUserModelId Windows assigns a packaged (UWP/MSIX) process --
+/// its own stable per-package identity, distinct from (and more durable
+/// than) the process's exe path, which embeds a version number under
+/// `WindowsApps` and so changes on every app update. None for an
+/// ordinary Win32 process, which simply has no AUMID to query.
+fn app_user_model_id(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+
+        // First call with no buffer: a packaged process reports
+        // ERROR_INSUFFICIENT_BUFFER and fills in the length actually
+        // needed; an ordinary Win32 process reports some other error
+        // (APPMODEL_ERROR_NO_APPLICATION, chiefly) since it has no AUMID
+        // at all -- that's the real "not packaged" signal, not a buffer
+        // issue to retry past.
+        let mut len: u32 = 0;
+        let probe = GetApplicationUserModelId(process, &mut len, None);
+        if probe != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+            let _ = CloseHandle(process);
+            return None;
+        }
+
+        let mut buf = vec![0u16; len as usize];
+        let result = GetApplicationUserModelId(process, &mut len, Some(PWSTR(buf.as_mut_ptr())));
+        let _ = CloseHandle(process);
+        if result != ERROR_SUCCESS {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+/// `EnumChildWindows` callback state for `resolve_hosted_pid`: the frame
+/// host's own pid (to recognize and skip), and whatever different pid
+/// we find among its children.
+struct ChildProcessSearch {
+    frame_pid: u32,
+    found_pid: Option<u32>,
+}
+
+/// `EnumChildWindows` callback. Stops enumerating (returns `FALSE`) the
+/// moment a child owned by a different process turns up -- that's the
+/// real hosted app, and there's normally exactly one such child per
+/// frame window.
+unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut ChildProcessSearch);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
+    if pid != 0 && pid != search.frame_pid {
+        search.found_pid = Some(pid);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// Modern UWP apps (Calculator, Mail, some Settings pages) don't run as
+/// their own top-level window -- Windows hosts them inside a shared
+/// `ApplicationFrameHost.exe` wrapper process, so naively resolving the
+/// foreground window's owning process gives the *same* identity
+/// (`ApplicationFrameHost.exe`) for every hosted app, making them
+/// indistinguishable from each other. The actual app's window is a
+/// direct child of the frame window, owned by a different (the real)
+/// process -- this finds that child's pid, so the caller can resolve
+/// identity against the real app instead of the shared host.
+fn resolve_hosted_pid(hwnd: HWND, frame_pid: u32) -> Option<u32> {
+    let mut search = ChildProcessSearch { frame_pid, found_pid: None };
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(enum_child_proc), LPARAM(&mut search as *mut _ as isize));
+    }
+    search.found_pid
+}
+
+/// The process behind the OS-level foreground window right now, and its
+/// window title. None if there's no foreground window or no process
+/// identity could be resolved at all (e.g. a protected system process)
+/// -- skip that tick rather than guessing.
+///
+/// Identity resolution order: if the foreground window belongs to the
+/// UWP host process, first swap in the real hosted app's pid
+/// (`resolve_hosted_pid`); then prefer that process's AppUserModelId
+/// (`app_user_model_id`) over its exe path, since packaged apps are
+/// exactly the case a plain exe path fails to distinguish.
+fn foreground_app() -> Option<AppIdentity> {
+    let hwnd: HWND = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return None;
+    }
+
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32)) };
+    if pid == 0 {
+        return None;
+    }
+
+    let effective_pid = process_exe_path(pid)
+        .filter(|exe| is_frame_host_exe(exe))
+        .and_then(|_| resolve_hosted_pid(hwnd, pid))
+        .unwrap_or(pid);
+
+    let identity = app_user_model_id(effective_pid)
+        .map(|aumid| format!("aumid:{aumid}"))
+        .or_else(|| process_exe_path(effective_pid))
+        .or_else(|| process_exe_path(pid))?;
+
+    let title = window_title(hwnd).unwrap_or_else(|| identity.clone());
+
+    Some(AppIdentity { identity, title })
 }
 
 /// Sends one event, (re)connecting to the engine first if needed. Per
@@ -215,7 +325,7 @@ fn send_event(client: &mut Option<EngineClient>, kind: &str, app: &AppIdentity, 
         "kind": kind,
         "target": {
             "kind": "app",
-            "app_bundle_id": app.exe_path,
+            "app_bundle_id": app.identity,
             "title": app.title,
         },
         "ts": ts,
@@ -303,7 +413,7 @@ fn handle_title_change(state: &mut SensorState, hwnd: HWND, idobject: i32, idchi
     let Some(current) = state.current_app.clone() else {
         return;
     };
-    if !is_browser_exe(&current.exe_path) {
+    if !is_browser_exe(&current.identity) {
         return;
     }
     // Ignore title changes on windows that aren't actually in front right
@@ -317,7 +427,7 @@ fn handle_title_change(state: &mut SensorState, hwnd: HWND, idobject: i32, idchi
     if new_title == current.title {
         return;
     }
-    let new_app = AppIdentity { exe_path: current.exe_path.clone(), title: new_title };
+    let new_app = AppIdentity { identity: current.identity.clone(), title: new_title };
     flush_and_switch(state, Some(new_app), now_ms());
 }
 

@@ -46,6 +46,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_SystemInformation",
+    # GetApplicationUserModelId, for telling apart UWP apps hosted inside
+    # the shared ApplicationFrameHost.exe process (see app_sensor.rs).
+    "Win32_Storage_Packaging_Appx",
 ] }
 
 
