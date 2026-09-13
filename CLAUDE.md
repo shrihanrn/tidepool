@@ -291,6 +291,27 @@ when the corresponding code actually gets written. Two are now done:
   "low-scoring/single-visit" are intentionally undecided — pick something
   simple when this gets built, tune later, same as `SWITCH_WINDOW_MS` and
   `DEFAULT_HALF_LIFE_DAYS`.
+- **Two organize modes are planned: basic (default) and an opt-in "deep
+  clean." Deferred entirely — do not build either the mode split or deep
+  clean's behavior until basic organize is complete and working.**
+  Recorded now so the eventual design is settled before anyone picks it
+  up: in basic mode, Tier 0 is what every table/module built so far
+  already treats it as — absolute, never overridden by anything. **In
+  deep clean specifically, that boundary narrows: only pinned tabs stay
+  untouchable. Every other Tier 0 signal (manually_grouped,
+  manually_positioned, manually_colored — i.e. groups and placements the
+  user made by hand, previously described everywhere in this file as
+  "never overridden by anything, ever") becomes fair game for
+  reorganizing, renaming, and reordering once the user has explicitly
+  opted into deep clean.** This is a real, deliberate narrowing of a rule
+  stated as absolute earlier in this document and in `SPEC.md` §5.1 — it
+  only applies to deep clean, never to basic/default organize, and it
+  only takes effect through an explicit opt-in, not silently. Closing
+  anything still stays consent-gated via the rundown in both modes; deep
+  clean is about more thorough placement/naming/ordering, not more
+  autonomous deletion — the two-button trust model (`SPEC.md`'s
+  organize=reversible / clear=only-destructive split) is unaffected by
+  any of this.
 
 ## Current status
 
