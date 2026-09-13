@@ -216,11 +216,13 @@ implemented, not this ordering:
    to the engine over bridge 2 rather than writing to SQLite itself, the
    same pattern the extension already follows via `native_host.rs`.
 3. **Engine proper**: co-occurrence graph and decay/reinforcement scoring
-   (§5.2, §5.3) are **done** — `engine/tidepool_engine/graph.py` and
-   `scoring.py`. Clustering, the Tier 0–3 pipeline, and group maintenance
-   (`tiers.py`, `maintenance.py`, `ordering.py`, `rules.py`,
-   `observations.py` per the migration doc §5) are **not started**. See
-   Current status below for what the two built modules actually do.
+   (§5.2, §5.3), Tier 0 bootstrap, Tier 1 (corrections-become-rules and
+   the domain-rule gap-filler), and clustering ungrouped tabs into new,
+   named groups (Tier 2/3) are all **done** —
+   `engine/tidepool_engine/graph.py`, `scoring.py`, `rules.py`,
+   `clustering.py`. Group maintenance and group ordering
+   (`maintenance.py`, `ordering.py`, `observations.py` per the migration
+   doc §5) are **not started**. See Current status below for specifics.
 4. **Actions**: grouping execution, consented closing, dock reordering,
    allowlisted graceful quit, session capture/restore — not started.
 5. **UI**: three panels, layouts, onboarding, observation queue, the
@@ -325,7 +327,7 @@ as an independent peer client.
 
 The Rust-to-Python migration described in `docs/MIGRATION-python-engine.md`
 is **complete for its own porting checklist (§4, steps 1–6)**: schema,
-rollup, and target/event capture ported faithfully (50 tests, ported
+rollup, and target/event capture ported faithfully (61 tests, ported
 1:1 from the original Rust test names/assertions, all passing); the
 bridge-2 socket server built and tested with genuinely concurrent client
 connections (not just one); `native_host.rs` reworked into a thin relay
@@ -362,6 +364,55 @@ reinforcement scoring exist and are tested:
   synthetic fixtures — e.g. `github.com` (heaviest real usage this
   session) scored highest of all targets, and a 17-year-old synthetic
   test event correctly decayed to ~0.
+
+**Tier 0 bootstrap, Tier 1, and clustering (Tier 2/3) are also done now**,
+past what the migration checklist itself called for:
+
+- Tier 0 bootstrap (`bridge.py`'s `handle_sync_groups`, triggered from
+  `extension/background.js`'s `syncExistingGroups()`): captured a real
+  user's 7 actual Chrome tab groups correctly on the first live attempt
+  — see `docs/MIGRATION-python-engine.md`-adjacent commit history for
+  details, not repeated here.
+- Tier 1 (`rules.py`): `record_correction` persists tab-move/recolor/
+  reorder corrections immediately, and generalizes a tab-move into a
+  `domain_group` rule. `apply_domain_rule_if_gap` enforces the
+  content-is-a-gap-filler decision above as real code — any existing
+  co-occurrence edge at all disqualifies the suggestion. **Known gap**:
+  nothing in the extension sends correction messages yet (would need
+  `chrome.tabGroups.onUpdated`/`onMoved` listeners) — the engine-side
+  handling is real and tested, the trigger isn't built.
+- Clustering (`clustering.py`): `cluster_ungrouped_targets` finds
+  connected components among ungrouped targets, using edges above
+  `MIN_CLUSTER_EDGE_WEIGHT` (1.0, a starting guess) with decay applied at
+  query time, requiring at least `MIN_CLUSTER_SIZE = 2` members.
+  `suggest_cluster_name` names a proposed cluster locally (dominant
+  domain, or the most common non-numeric significant word shared across
+  titles) — **not** an LLM call. `SPEC.md` §5.1's Tier 3 envisioned
+  Chrome's on-device Prompt API for this, which is JavaScript-only and
+  unreachable from this Python process without a real rewrite of bridge
+  1/2's synchronous relay design to support engine-initiated messages.
+  This heuristic is a deliberate, stated substitute — efficient, zero new
+  dependencies, entirely local — not a claim that it matches LLM naming
+  quality. Both the dominant-domain ratio check and the word-tiebreak
+  were fixed during testing to be strictly deterministic (no reliance on
+  Python's per-process string hash randomization affecting tie order) —
+  verified passing across multiple explicit `PYTHONHASHSEED` values, not
+  just the default. `apply_clusters` creates the group and assigns
+  members with `manually_grouped=False` (engine-decided, not Tier 0, so
+  group maintenance can still correct it later). Validated against real
+  session data: correctly found a real cluster among genuinely
+  co-occurring ungrouped targets — the result itself was an honest
+  demonstration of a real limitation (it clustered together several
+  unrelated real sites visited in rapid dev-testing succession, not
+  because they're behaviorally related for actual personal use), which
+  is exactly why `MIN_CLUSTER_EDGE_WEIGHT`/`SWITCH_WINDOW_MS` stay
+  explicitly tunable rather than treated as finished.
+
+**Two organize modes (basic vs. an opt-in "deep clean" that can touch
+Tier 0 except pinned tabs) are a recorded decision, not yet built at
+all** — see the design-decision entry above. Everything described in
+this section is basic-mode behavior; deep clean doesn't exist in any
+form yet.
 
 Clustering, Tier 0–3 resolution, group maintenance, group ordering, rule
 persistence, session detection, and observation generation are still
