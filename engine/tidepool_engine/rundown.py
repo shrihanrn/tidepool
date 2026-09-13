@@ -1,0 +1,48 @@
+"""SPEC.md §5.4/§5.5/§8.1: `request_rundown`, the Now panel's decay
+report -- "you have N dead groups, M dead tabs, here's what they cost."
+
+**Read-only by design.** Unlike `organize.py`, which is allowed to
+relocate/ungroup targets because the user pressed the Organize button,
+opening the rundown must not itself change anything -- it's a report,
+not an action. `maintenance.maintain_groups` is called with
+`dry_run=True` for exactly this reason: same detection logic
+`organize.py` uses (so the two can never disagree about what counts as
+dead/weak), but with the mutating side effects skipped.
+
+**`evictions` here means "would be recommended if you organized right
+now," not "already happened."** There's no persisted log of past
+organize runs (that's `observations`, SPEC.md §8, not started) for this
+to read instead -- inventing one wasn't in scope for wiring the rundown
+message itself, so this reports live, re-derived recommendations rather
+than history. Revisit once §8 exists.
+
+**`resource_cost` is always `[]`, not a placeholder to fill in later
+without noticing.** SPEC.md §8.1 requires real OS-level numbers
+(memory/CPU/battery) -- "a browser extension cannot produce this
+sentence" -- and is explicit that faking a number here is worse than
+omitting it ("do not fake per-tab memory precision"). Nothing in the
+current bridge-2 protocol carries live resource data (app-side sensors
+send historical focus/idle dwell events, not point-in-time process
+stats), so there is nothing honest to report yet.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from . import maintenance
+
+
+def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, Any]:
+    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms, dry_run=True)
+    dead_groups = maintenance.find_dead_groups(conn, profile_id, now_ms)
+
+    return {
+        "type": "rundown",
+        "dead_groups": dead_groups,
+        "dead_tabs": maintenance_result["dead_weight"],
+        "quick_lookup": maintenance_result["quick_lookup"],
+        "evictions": maintenance_result["relocations"],
+        "resource_cost": [],
+    }

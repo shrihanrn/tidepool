@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, organize, rules, scoring
+from . import db, graph, hashing, organize, rules, rundown, scoring
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -201,10 +201,10 @@ def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[
 # built yet -- this migration ports what already existed (schema,
 # rollup, event capture), it doesn't invent the engine logic that was
 # never there in either language. Each responds honestly rather than
-# silently no-opping. request_organize used to be here too; it's wired
-# now (organize.build_organize_plan).
+# silently no-opping. request_organize/request_rundown used to be here
+# too; both are wired now (organize.build_organize_plan,
+# rundown.build_rundown).
 _NOT_YET_IMPLEMENTED = {
-    "request_rundown": "rundown not implemented yet",
     "request_sessions": "sessions not implemented yet",
     "request_session_restore": "session restore not implemented yet",
     "set_notification_setting": "notification settings not implemented yet",
@@ -226,6 +226,9 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
 
     if msg_type == "request_organize":
         return organize.build_organize_plan(conn, profile_id, db.now_ms())
+
+    if msg_type == "request_rundown":
+        return rundown.build_rundown(conn, profile_id, db.now_ms())
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}

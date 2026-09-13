@@ -36,6 +36,15 @@ HOME_WEIGHT_THRESHOLD = 1.0
 RELOCATION_WEIGHT_THRESHOLD = 2.0
 DEAD_WEIGHT_MIN_DAYS = 14.0
 DEAD_WEIGHT_SCORE_THRESHOLD = 0.5
+# SPEC.md §5.5 distinguishes two decay levels: a dead tab inside a group
+# that's still active (DEAD_WEIGHT_* above, per-target) vs. a group
+# that's stopped being used entirely. GROUP_DEAD_MIN_DAYS is the latter
+# -- deliberately just a recency check against groups.last_focused_at
+# (the same signal ordering.py already reads for position) rather than
+# an aggregate of member scores, since that's simpler and there's no
+# existing per-group score to reuse. Same starting-guess status as every
+# other threshold here.
+GROUP_DEAD_MIN_DAYS = 14.0
 # Not 0.5 -- the extension's own MIN_FOCUS_DURATION_MS floor (750ms)
 # means no real event ever reaches the engine below
 # reinforcement_increment(750ms) =~ 0.56, so a 0.5 threshold would make
@@ -83,13 +92,43 @@ def _visit_count(conn: sqlite3.Connection, profile_id: str, target_id: str) -> i
     return raw + rolled_up
 
 
-def maintain_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> dict[str, list[dict[str, Any]]]:
+def find_dead_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> list[dict[str, Any]]:
+    """SPEC.md §5.5 point 1: "groups you've stopped using entirely" --
+    read-only, like dead-weight/quick-lookup; always a closure
+    recommendation for the rundown, never something this function (or
+    any caller) acts on automatically. Applies even to Tier 0 groups --
+    same "Tier 0 protects placement, not decay visibility" rule as
+    per-target dead-weight.
+    """
+    rows = conn.execute(
+        "SELECT id, last_focused_at, created_at FROM groups WHERE profile_id = ?", (profile_id,)
+    ).fetchall()
+
+    dead = []
+    for group_id, last_focused_at, created_at in rows:
+        reference_ts = last_focused_at if last_focused_at is not None else created_at
+        days_since = (now_ms - reference_ts) / db.DAY_MS
+        if days_since >= GROUP_DEAD_MIN_DAYS:
+            dead.append({"group_id": group_id, "days_since_focus": days_since})
+    return dead
+
+
+def maintain_groups(
+    conn: sqlite3.Connection, profile_id: str, now_ms: int, dry_run: bool = False
+) -> dict[str, list[dict[str, Any]]]:
     """Re-examines every currently-grouped target. Returns what happened,
-    categorized -- callers (eventually request_organize/request_rundown)
-    decide what to report to the user; this function just makes the
-    placement decisions and applies the reversible ones (relocation,
+    categorized -- callers (`organize.py`/`rundown.py`) decide what to
+    report to the user; this function just makes the placement decisions
+    and, unless `dry_run`, applies the reversible ones (relocation,
     refiling) directly. Dead-weight and quick-lookup are never applied
-    automatically -- both are consent-gated closure recommendations.
+    automatically regardless of `dry_run` -- both are always consent-gated
+    closure recommendations, never a placement action.
+
+    `dry_run=True` is what `rundown.py` uses: viewing the Now panel's
+    decay report must not itself relocate or ungroup anything -- only the
+    Organize action (`organize.py`, `dry_run=False`) is allowed to change
+    placement. Same detection logic either way, so the two callers can
+    never disagree about what counts as weak-at-home/strong-elsewhere.
     """
     result: dict[str, list[dict[str, Any]]] = {
         "relocations": [], "refiled": [], "dead_weight": [], "quick_lookup": [],
@@ -121,7 +160,8 @@ def maintain_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> d
             )
 
             if weak_at_home and strong_elsewhere:
-                db.set_target_group(conn, profile_id, target_id, best_other_group_id, manually_grouped=False)
+                if not dry_run:
+                    db.set_target_group(conn, profile_id, target_id, best_other_group_id, manually_grouped=False)
                 result["relocations"].append(
                     {"target_id": target_id, "from_group": current_group_id, "to_group": best_other_group_id}
                 )
@@ -135,11 +175,12 @@ def maintain_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> d
                 # one-off lookup.
                 score = scoring.target_score(conn, profile_id, target_id, now_ms)
                 visits = _visit_count(conn, profile_id, target_id)
-                conn.execute(
-                    "UPDATE targets SET group_id = NULL WHERE profile_id = ? AND id = ?",
-                    (profile_id, target_id),
-                )
-                conn.commit()
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE targets SET group_id = NULL WHERE profile_id = ? AND id = ?",
+                        (profile_id, target_id),
+                    )
+                    conn.commit()
                 if score < QUICK_LOOKUP_SCORE_THRESHOLD and visits <= QUICK_LOOKUP_MAX_VISITS:
                     result["quick_lookup"].append({"target_id": target_id, "from_group": current_group_id})
                 else:

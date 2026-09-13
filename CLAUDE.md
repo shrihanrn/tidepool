@@ -553,27 +553,47 @@ Revisit before the extension actually starts executing `organize_plan`
 responses, since an empty Chrome tab group lingering forever is a real
 UX question, not just an engine one.
 
+**`request_rundown` is wired now — done.** `rundown.py`'s
+`build_rundown` is **read-only**, unlike `organize.py`: it calls
+`maintenance.maintain_groups(..., dry_run=True)` (a new parameter added
+for exactly this) so viewing the Now panel's decay report can never
+itself relocate or ungroup a target — only pressing Organize is allowed
+to change placement. Same detection logic either way (one code path, so
+the two can't disagree about what counts as weak/dead). Adds
+`maintenance.find_dead_groups` for SPEC.md §5.5's *other* decay level —
+a whole group gone stale, not just one tab inside an active
+group — using `groups.last_focused_at` directly (the same recency
+signal `ordering.py` already reads) rather than an aggregate of member
+scores, and applying even to Tier 0 groups (dead-visibility, not
+placement). Returns `{"type": "rundown", "dead_groups": [...],
+"dead_tabs": [...], "quick_lookup": [...], "evictions": [...],
+"resource_cost": []}`. Two honest gaps, not silently papered over:
+`evictions` here means "would be recommended right now," not "already
+happened" — there's no persisted log of past organize runs to report
+instead (that's `observations`, §8, not started); and `resource_cost`
+is hardcoded to `[]` because SPEC.md §8.1 requires real OS-level
+memory/CPU/battery numbers that only an app-side sensor can produce,
+and nothing in the bridge-2 protocol carries that data yet — SPEC.md
+itself says faking a number here is worse than omitting it.
+
 Session detection and observation generation are still **not
 started** — that's the rest of step 3 in the build order above.
 
 ### Next steps (engine track), in order
 
-1. **Wire `request_rundown`** — `maintenance.py` already produces
-   `dead_weight` and `quick_lookup` lists (both intentionally excluded
-   from `organize_plan`, see above); nothing routes them into a real
-   rundown response yet.
-2. **Session detection and restore (§10)** — not started, a genuinely
+1. **Session detection and restore (§10)** — not started, a genuinely
    separate build. `sessions`/`session_members` exist in the schema but
    nothing populates or reads them.
-3. **Observations (§8)** — not started. The reopen→bookmark offer,
-   resource-cost reporting, context-split detection. Some of this will
+2. **Observations (§8)** — not started. The reopen→bookmark offer,
+   resource-cost reporting (needed for `rundown.py`'s `resource_cost` to
+   stop being `[]`), context-split detection. Some of this will
    eventually want data from the app-side sensors (once built), but
    nothing here is blocked on them yet.
-4. **Deep clean mode** — recorded decision (see above), zero
-   implementation, deliberately deferred until basic organize (steps
-   1 above, plus the now-wired `request_organize`) is fully working
-   end-to-end.
-5. **Decide the empty-group question above** before the extension is
+3. **Deep clean mode** — recorded decision (see above), zero
+   implementation, deliberately deferred until basic organize
+   (`request_organize`/`request_rundown`, both now wired) is fully
+   working end-to-end.
+4. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
 
 Two things adjacent to this track but NOT in it, worth knowing about so
