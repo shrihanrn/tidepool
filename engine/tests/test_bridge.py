@@ -130,3 +130,61 @@ async def test_close_event_references_target_by_id():
             serve_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await serve_task
+
+
+@pytest.mark.asyncio
+async def test_two_sequential_focus_events_populate_the_graph():
+    """End-to-end check that handle_event's wiring to graph.record_transition
+    (SPEC.md §5.2) actually fires for real events arriving over the socket
+    -- not just when the graph functions are called directly in
+    test_graph.py.
+    """
+    conn = sqlite3.connect(":memory:")
+    conn.isolation_level = None
+    conn.execute("PRAGMA foreign_keys = ON")
+    migrate(conn, "test-profile")
+
+    server = await asyncio.start_server(
+        lambda r, w: bridge._handle_client(conn, "test-profile", r, w), host="127.0.0.1", port=0
+    )
+    port = server.sockets[0].getsockname()[1]
+
+    async with server:
+        serve_task = asyncio.create_task(server.serve_forever())
+        try:
+            first = await _send_and_receive(
+                port,
+                {
+                    "type": "event",
+                    "kind": "focus",
+                    "target": {"kind": "tab", "url": "https://graph-a.example.com", "title": "Graph A"},
+                    "ts": 1000,
+                    "duration_ms": 2000,
+                },
+            )
+            # Sequential, not concurrent -- so this is unambiguously "the
+            # next focus event after the first one," matching how a real
+            # client naturally behaves (one focus period ends before the
+            # next begins).
+            second = await _send_and_receive(
+                port,
+                {
+                    "type": "event",
+                    "kind": "focus",
+                    "target": {"kind": "tab", "url": "https://graph-b.example.com", "title": "Graph B"},
+                    "ts": 5000,
+                    "duration_ms": 2000,
+                },
+            )
+
+            edge = conn.execute(
+                "SELECT a_id, b_id, weight FROM edges WHERE profile_id = 'test-profile'"
+            ).fetchone()
+            assert edge is not None, "a real focus-to-focus transition over the socket should create an edge"
+            a_id, b_id, weight = edge
+            assert {a_id, b_id} == {first["target_id"], second["target_id"]}
+            assert weight > 0
+        finally:
+            serve_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await serve_task

@@ -298,9 +298,16 @@ def insert_event(
     kind: str,
     ts: int,
     duration_ms: Optional[int] = None,
-) -> None:
-    conn.execute(
+) -> int:
+    """Returns the new row's id -- used by graph.record_transition to find
+    "the focus event immediately before this one" unambiguously. Ordering
+    by ts alone isn't quite safe: two different clients (browser + a
+    future app-focus sensor) could in principle log the same millisecond,
+    and AUTOINCREMENT id reflects true insertion order regardless.
+    """
+    cursor = conn.execute(
         "INSERT INTO events (profile_id, target_id, kind, ts, duration_ms) VALUES (?, ?, ?, ?, ?)",
         (profile_id, target_id, kind, ts, duration_ms),
     )
     conn.commit()
+    return cursor.lastrowid

@@ -215,13 +215,12 @@ implemented, not this ordering:
    started. Per the migration's ownership rule, this will report events
    to the engine over bridge 2 rather than writing to SQLite itself, the
    same pattern the extension already follows via `native_host.rs`.
-3. **Engine proper**: co-occurrence graph, decay scoring, clustering, the
-   Tier 0–3 pipeline, group maintenance — not started, and now Python
-   work (`engine/tidepool_engine/graph.py`, `scoring.py`, `tiers.py`,
-   `maintenance.py`, `ordering.py`, `rules.py`, `observations.py` per the
-   migration doc §5 — none of these files exist yet). Must be built and
-   tested against real data already logged by steps 1–2, not synthetic
-   fixtures.
+3. **Engine proper**: co-occurrence graph and decay/reinforcement scoring
+   (§5.2, §5.3) are **done** — `engine/tidepool_engine/graph.py` and
+   `scoring.py`. Clustering, the Tier 0–3 pipeline, and group maintenance
+   (`tiers.py`, `maintenance.py`, `ordering.py`, `rules.py`,
+   `observations.py` per the migration doc §5) are **not started**. See
+   Current status below for what the two built modules actually do.
 4. **Actions**: grouping execution, consented closing, dock reordering,
    allowlisted graceful quit, session capture/restore — not started.
 5. **UI**: three panels, layouts, onboarding, observation queue, the
@@ -246,7 +245,7 @@ as an independent peer client.
 
 The Rust-to-Python migration described in `docs/MIGRATION-python-engine.md`
 is **complete for its own porting checklist (§4, steps 1–6)**: schema,
-rollup, and target/event capture ported faithfully (8 tests, ported
+rollup, and target/event capture ported faithfully (27 tests, ported
 1:1 from the original Rust test names/assertions, all passing); the
 bridge-2 socket server built and tested with genuinely concurrent client
 connections (not just one); `native_host.rs` reworked into a thin relay
@@ -256,12 +255,37 @@ old Rust `engine/` crate (`Cargo.toml`, `src/*.rs`) has been deleted from
 the repo — this is not a parallel implementation, the Python version is
 the only one.
 
-**Step 4 of the migration checklist (§4.7 in the doc numbering — "implement
-the engine logic fresh in Python") is explicitly NOT done.** No
-co-occurrence graph, decay scoring, tiers, clustering, group maintenance,
-or session detection exists in any language. That's step 3 of the overall
-build order above, unstarted, same as it was before the migration — the
-migration ported what existed, it didn't invent what was never built.
+**Step 4 of the migration checklist ("implement the engine logic fresh in
+Python") is partially done.** The co-occurrence graph and decay/
+reinforcement scoring exist and are tested:
+
+- `graph.py`: `record_transition()` is called from `bridge.py`'s
+  `handle_event` on every real `focus` event, and reinforces an edge
+  between the previous and current target if they're different and
+  within `SWITCH_WINDOW_MS` (5 minutes, a starting guess per §5.3's own
+  "pick something simple" instruction — not measured). `edges` is one row
+  per *unordered* pair (canonical `(a_id, b_id)` via sorting), matching
+  the schema comment in `SPEC.md` §4.1. This updates incrementally, one
+  edge per real transition — it does not periodically recompute the
+  whole graph.
+- `scoring.py`: `target_score()` is a **pure function** of a target's
+  `events` + `event_daily_rollups` history — there is no stored/mutable
+  score column anywhere. Each historical focus event contributes
+  `reinforcement_increment(duration_ms)` (log-scaled, so one very long
+  session doesn't permanently dominate) decayed by
+  `decay_factor(elapsed_ms)` (exponential, half-life
+  `DEFAULT_HALF_LIFE_DAYS = 7.0`, also a starting guess) from when it
+  happened to now. This was a deliberate choice over an incrementally-
+  updated score column: decay composes correctly for free this way, and
+  a score can never drift out of sync with the events behind it.
+- Both were validated against real accumulated session data, not just
+  synthetic fixtures — e.g. `github.com` (heaviest real usage this
+  session) scored highest of all targets, and a 17-year-old synthetic
+  test event correctly decayed to ~0.
+
+Clustering, Tier 0–3 resolution, group maintenance, group ordering, rule
+persistence, session detection, and observation generation are still
+**not started** — that's the rest of step 3 in the build order above.
 
 Windows: bridge 2 is a loopback TCP socket (§2.4), which needs no
 platform-specific code — the earlier Unix-socket/named-pipe design (§2.3)

@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, hashing
+from . import db, graph, hashing, scoring
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -109,9 +109,17 @@ def handle_event(conn: sqlite3.Connection, profile_id: str, message: dict[str, A
         return {"type": "error", "message": "event needs either target or target_id"}
 
     try:
-        db.insert_event(conn, profile_id, resolved_target_id, kind, ts, duration_ms)
+        event_id = db.insert_event(conn, profile_id, resolved_target_id, kind, ts, duration_ms)
     except sqlite3.Error as e:
         return {"type": "error", "message": str(e)}
+
+    if kind == "focus":
+        # SPEC.md §5.2: the co-occurrence graph is built from real
+        # focus transitions as they happen, not recomputed in batch.
+        # close/idle events don't represent "switching to" anything, so
+        # they never create or reinforce an edge.
+        reinforcement = scoring.reinforcement_increment(duration_ms or 0)
+        graph.record_transition(conn, profile_id, resolved_target_id, ts, event_id, reinforcement)
 
     return {"type": "ack", "target_id": resolved_target_id}
 

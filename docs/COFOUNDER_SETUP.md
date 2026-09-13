@@ -122,7 +122,7 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 python -m pytest -v
 ```
-This should end with all tests passing (8, as of this writing). The `.venv`
+This should end with all tests passing (27, as of this writing). The `.venv`
 step only needs to happen once — `source .venv/bin/activate` is what you
 run each new terminal session before working in `engine/`.
 
