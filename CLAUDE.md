@@ -45,12 +45,12 @@ blocks anybody else:
   decision below). This is the track with the most done so far; see
   Current status and "Next steps (engine track)" at the end of that
   section for exactly where to pick up.
-- **Windows app-side sensor (`app/src-tauri/src/app_sensor.rs`)** — one
-  cofounder, on a real Windows machine. Done, verified end-to-end — see
+- **Windows app-side sensor (`app/src-tauri/src/app_sensor.rs`)** —
+  Saarang, on a real Windows machine. Done, verified end-to-end — see
   "The Windows app sensor" below.
-- **macOS app-side sensor** — the other cofounder, on a real Mac. Not
-  started yet. Same job as the Windows one (application focus/idle,
-  reporting to the engine over bridge 2) but needs macOS-specific APIs
+- **macOS app-side sensor** — Mukil, on a real Mac. Not started yet.
+  Same job as the Windows one (application focus/idle, reporting to the
+  engine over bridge 2) but needs macOS-specific APIs
   (NSWorkspace/CoreGraphics) instead of Win32 calls — see "The Windows
   app sensor" below for the pattern to mirror, not the platform calls
   themselves.
