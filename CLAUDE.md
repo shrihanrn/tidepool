@@ -170,24 +170,32 @@ dependency, mirrors Saarang's Windows lane exactly:*
 
 *Lane 2 — extension-side JS, `extension/background.js`, genuinely
 OS-agnostic (assigned here because your machine is the one that can
-test it end-to-end, not because it's Mac-specific work):*
-5. `organize_plan` execution — `chrome.tabGroups.move()`/
-   `chrome.tabs.group()` calls responding to a real plan from
-   `request_organize`. `native_host.rs` already relays it unchanged
-   (it's a dumb relay); nothing on the extension side calls it yet.
-6. Correction-message triggers — `chrome.tabGroups.onUpdated`/
-   `onMoved`, and watching `chrome.tabs.onUpdated`'s `groupId` field for
-   membership changes — sending `moved_tab`/`recolored_group`/
-   `reordered_group`/`set_closure_preference` corrections back to the
-   engine. All four are real, tested engine-side (`rules.py`); none of
-   them have ever had a trigger.
-7. Session-tab restore — `chrome.tabs.create()` calls per a
-   `session_restore_plan`'s `tabs` list from `request_session_restore`.
+test it end-to-end, not because it's Mac-specific work) — done, with
+caveats, see "Extension-side execution" below for full detail:*
+5. `organize_plan` execution — done (`executeOrganizePlan`). Three
+   passes (membership/naming/color, ungrouping, ordering), plus a
+   self-suppression mechanism so executing the engine's own plan doesn't
+   get reported back as a user correction.
+6. Correction-message triggers — done for three of the four:
+   `moved_tab`/`recolored_group`/`reordered_group` all have real Chrome
+   event listeners now. `set_closure_preference` still has no trigger and
+   structurally can't from this file alone — it needs a rundown UI action
+   that doesn't exist yet (same gap the Tier 1 entry above already
+   documents), not a Chrome tab/group event.
+7. Session-tab restore — done (`executeSessionRestore`), with a known
+   data-model limitation (`domain`-only, no full URL stored anywhere —
+   see below).
 
-If lane 2 turns out to be blocked by the same native-messaging issue
-Saarang hit, stop and report back rather than working around it quietly
-— that's a shared problem to solve, not something to route around per
-person.
+**Not actually the same native-messaging block Saarang hit, but hit a
+real blocker anyway and reported it per the instruction above rather than
+routing around it**: this Mac's Chrome (153.x) doesn't support
+`--load-extension` from the command line at all (confirmed with and
+without the manifest's `key` field), and there's no Accessibility
+permission to script the native "Load Unpacked" file picker either. No
+way found to load *any* extension into real Chrome without one manual
+click. Verified everything short of that via a mock-Chrome-API Node
+harness instead (see below) — real confidence in the logic, not a
+substitute for the real thing.
 
 ```
 tidepool/
@@ -1090,13 +1098,14 @@ delivery would need.
    mechanism, and a packaging decision (external API vs. a bundled local
    model, this package's first real runtime dependency). Not started.
 
-Two things adjacent to this track but NOT in it, worth knowing about so
-they aren't mistaken for done: nothing in the extension yet executes an
-`organize_plan` once `request_organize` starts returning real ones
-(`native_host.rs` will relay it unchanged — it's a dumb relay — but
-`extension/background.js` has no code to call
-`chrome.tabGroups.move()`/`chrome.tabs.group()` on receiving one), and
-nothing sends `correction` messages yet (see the Tier 1 entry above).
+Two things adjacent to this track but NOT in it, worth knowing about --
+**both now done, on the extension side, as of Mukil's Lane 2 work (see
+"Extension-side execution" below), not by this track**: `organize_plan`
+execution and correction-message triggers. `native_host.rs` was always
+just a dumb relay for the former; the engine-side correction handling
+(see the Tier 1 entry above) was always real and tested, just missing a
+trigger. Both gaps are closed now, with one honest caveat each -- see the
+dedicated section below for specifics.
 
 Windows: bridge 2 is a loopback TCP socket (§2.4), which needs no
 platform-specific code — the earlier Unix-socket/named-pipe design (§2.3)
@@ -1443,3 +1452,140 @@ pattern already proven for activation tracking, but the notification
 *registration* itself for those two specifically has not been exercised
 against a real sleep/wake cycle — worth a real test when convenient
 rather than forcing one mid-session.
+
+## Extension-side execution (Mukil's Lane 2)
+
+`extension/background.js` now executes what the engine decides, closing
+both gaps the "Remaining v1 work division" section above used to list as
+adjacent-but-not-done. All three functions/listener groups below only
+ever translate an already-made decision into Chrome API calls — no
+placement/naming/ordering logic of any kind lives in this file, same
+"engine decides, client executes" principle as everywhere else in this
+project.
+
+**`organize_plan` execution (`executeOrganizePlan`).** Three passes, run
+in order because each depends on the previous having settled: (1)
+membership + naming/color per group — resolves `target_ids` to live
+`tabId`s via the existing `tabTargetIds` map (learned from focus-event
+acks), creates a Chrome group via `chrome.tabs.group()` if none exists
+yet for that name or reuses the matching one otherwise (same
+match-by-name convention `sync_groups`/`find_user_group_by_name` already
+established, since Chrome's own group id is session-local), then
+`chrome.tabGroups.update()`s title/color unconditionally; (2) ungroups
+any tab whose target_id isn't in *any* group in the new plan anymore —
+`organize.py`'s `evictions` field only covers relocations (already fully
+expressed by pass 1 placing the target in its new group), so this pass
+is what actually reflects a target the engine ungrouped entirely
+(`refiled`/`quick_lookup`) back into Chrome, since neither shows up in
+`evictions` or any group's `target_ids`; (3) orders groups left-to-right
+by ascending `position`, moving each group to `index: -1` (end of
+window) in that order — moving group N to the end after 0..N-1 are
+already placed reproduces the right relative order without computing an
+exact tab index up front. Single-window only for now, no multi-window
+layout concept exists anywhere in this plan's shape yet.
+
+**Resolves the "should an emptied group be deleted" open question from
+the execution side** (the design-decision list above still calls this
+genuinely unresolved at the data-model level): Chrome has no concept of
+an empty tab group at all — the last tab leaving one removes it
+automatically — so a plan group with `target_ids: []` simply has nothing
+for this code to create or update. There's no Chrome-side group left to
+explicitly delete, regardless of what the engine's own `groups` row
+still says.
+
+**Correction-message triggers.** `chrome.tabs.onUpdated` (watching its
+`groupId` field) sends `moved_tab`; `chrome.tabGroups.onUpdated` (only
+when `color` actually changed, since a title-only change has no
+correction kind at all — `rules.py` has no "renamed_group" action) sends
+`recolored_group`; `chrome.tabGroups.onMoved` sends `reordered_group`,
+reading position back the same lowest-tab-index approximation
+`syncExistingGroups()` already uses. `set_closure_preference` (the fourth
+correction kind `rules.record_correction` handles) has no trigger here
+and can't: it's not a Chrome tab/group event at all, it's a user
+expressing "always suggest"/"always protect" a domain from a rundown UI
+action, and no rundown UI exists yet (the exact gap the Tier 1 entry
+above already documents) — not something to fake a stand-in UI for in
+this file.
+
+**The feedback-loop problem, and how it's handled.** Calling
+`chrome.tabs.group()`/`chrome.tabGroups.update()`/`chrome.tabGroups.move()`
+to execute a plan fires the *exact same* Chrome events a real user drag
+does. Without a guard, `executeOrganizePlan` would immediately report the
+engine's own decision back to itself as a user "correction," corrupting
+Tier 0/domain-rule state with phantom overrides. Fixed with two `Set`s
+(`suppressGroupChangeForTabIds`/`suppressGroupEventForGroupIds`) —
+populated right before each self-caused API call, and consumed (deleted)
+the first time the matching event arrives, so exactly one self-caused
+event is swallowed per action, never more. Verified directly (see
+Testing below): executing an organize_plan produces zero correction
+messages, and a subsequent *real* simulated user action on the same
+group correctly produces exactly one.
+
+**The shared limitation across all three correction triggers**: each
+needs the engine's own `group_id`, which this extension only ever learns
+from a real `organize_plan` response (`engineGroupIdByChromeGroupId`,
+populated in pass 1 above) — `sync_groups`'s ack deliberately doesn't
+return ids (see `handle_sync_groups`), so a group this session has only
+ever synced but never organized has no known engine `group_id` yet. A
+correction on such a group is skipped with a `console.warn` rather than
+sent with a guessed id. Resolves itself in practice once
+`executeOrganizePlan` has run at least once this session — which,
+combined with the fact that nothing yet triggers `request_organize` in
+the first place (no UI exists to call it — same gap as before this Lane
+2 work), means this is a real bootstrapping order dependency worth
+knowing about, not a bug.
+
+**Session-tab restore (`executeSessionRestore`).** Opens each
+`session_restore_plan.tabs` entry via `chrome.tabs.create()`.
+`plan.apps` (relaunching applications) is handled entirely separately, on
+the Tauri app side (`relaunch_app_by_bundle_id` in
+`app_sensor_macos.rs`/Saarang's Windows equivalent) — there is no channel
+today for this extension and the Tauri app to coordinate on one shared
+restore action (both only ever talk to the engine, never to each other),
+so a real "restore this whole session" user action would need to trigger
+`request_session_restore` from *both* clients today, or a new
+orchestration mechanism neither side has yet. Not solved here, since it's
+a genuinely separate architecture question from "can this extension open
+the tabs it's told about," which is what this item asked for.
+
+**Known, structural limitation, not an extension-side bug**: `plan.tabs`
+entries carry `domain`, never a full URL — `targets.url_hash` is the only
+thing the schema stores for a tab's address (`engine/tidepool_engine/db.py`),
+a deliberate privacy/dedup choice, not an oversight. Restoring to
+`https://<domain>` is the best available approximation with today's
+data — it reopens the right site, not necessarily the exact original
+page/path. Worth flagging to whoever owns the schema if higher-fidelity
+restore ends up mattering; storing a real URL alongside the hash is a
+schema/privacy tradeoff this file has no business deciding on its own.
+
+**Testing, and the real blocker hit along the way.** Chrome only exposes
+`chrome.tabGroups`/`chrome.tabs` inside a loaded extension's own service
+worker context — there is no way to exercise any of the above from a
+plain page or devtools console. Loading the unpacked extension into a
+real Chrome profile needs one manual click
+(`chrome://extensions` → Developer mode → Load unpacked), the same step
+flagged as still-open in "the macOS app sensor"'s native-messaging
+investigation above. **This is a different, more mundane blocker than
+the one Saarang hit, not the same one** — his is (likely) a Chrome
+enterprise policy refusing native messaging specifically; this is
+`--load-extension`'s CLI flag not working at all on this Chrome version
+(153.x), confirmed with *and* without the manifest's `key` field, so
+it's not the key-pinning either. No CLI/scripted path was found around
+it. Reported rather than routed around, per the explicit instruction for
+this lane.
+
+In the meantime, verified as much as is possible without a loaded
+extension: a throwaway Node harness (`vm`-loads the real
+`background.js` source against a hand-written mock of
+`chrome.tabs`/`chrome.tabGroups`/`chrome.runtime`, not part of the repo)
+exercised `executeOrganizePlan`, `executeSessionRestore`, and all three
+correction-trigger listeners directly. Confirms: group creation,
+naming/color, the ungrouping pass, and position ordering all produce the
+right mock API calls; the suppression mechanism produces zero
+corrections from the extension's own execution and exactly one from a
+simulated real user action, with the right engine `group_id` attached;
+an unknown group is skipped with a warning rather than guessed; session
+restore opens the right `https://<domain>` URL. This is real confidence
+in the logic, but not a substitute for a real loaded extension against
+real Chrome tab-group behavior — that verification is still open,
+pending the one manual click above.

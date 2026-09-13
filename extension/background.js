@@ -33,6 +33,39 @@ let focusStartedAt = null;
 // instead of re-resolving/re-hashing the tab's info a second time.
 const tabTargetIds = new Map();
 
+// Chrome's tab-group id is session-local and ephemeral (doesn't survive a
+// browser restart) -- the engine's own group_id is the durable one. These
+// two maps are the extension's only way to translate between them, and
+// they're populated *exclusively* from real organize_plan responses
+// (see executeOrganizePlan below), which is the one message shape that
+// ever hands both ids for the same group at once. There is no other
+// source for this mapping -- sync_groups's ack (see handle_sync_groups)
+// deliberately doesn't return ids, so a group the extension has only
+// ever synced (never organized) has no known engine group_id yet. See
+// the correction-trigger listeners below for the concrete consequence.
+const engineGroupIdByChromeGroupId = new Map();
+const chromeGroupIdByEngineGroupId = new Map();
+
+// Last-known {title, color} per Chrome group id, so chrome.tabGroups
+// .onUpdated (which fires on *any* property change, not just the one
+// that actually changed) can tell a real recolor apart from a rename or
+// a collapse/expand -- only a recolor has a corresponding correction
+// kind (rules.py has no "renamed_group" action at all).
+const lastKnownGroupProps = new Map();
+
+// Tab/group ids whose *next* Chrome event is expected to be caused by
+// this extension's own organize_plan execution, not a real user action.
+// Without this, calling chrome.tabs.group()/chrome.tabGroups.update() to
+// execute a plan would fire the exact same onUpdated/onMoved events a
+// manual drag does, and the correction-trigger listeners below would
+// dutifully report the engine's own decision back to itself as if the
+// user had just overridden it -- corrupting Tier 0/domain-rule state
+// with phantom "corrections." Each entry is consumed (deleted) the first
+// time the matching event arrives, so exactly one self-caused event is
+// swallowed per action, never more.
+const suppressGroupChangeForTabIds = new Set();
+const suppressGroupEventForGroupIds = new Set();
+
 // FIFO of tabIds whose focus event is awaiting an ack. Safe without an
 // explicit correlation id because native_host.rs processes exactly one
 // message at a time in a strict read-handle-write loop, and a native
@@ -48,6 +81,14 @@ function connect() {
       if (tabId !== undefined) {
         tabTargetIds.set(tabId, message.target_id);
       }
+      return;
+    }
+    if (message && message.type === "organize_plan") {
+      executeOrganizePlan(message).catch((e) => console.warn("tidepool: organize_plan execution failed:", e));
+      return;
+    }
+    if (message && message.type === "session_restore_plan") {
+      executeSessionRestore(message).catch((e) => console.warn("tidepool: session restore failed:", e));
       return;
     }
     console.log("tidepool: native host says", message);
@@ -123,6 +164,148 @@ async function syncExistingGroups() {
     }
   } catch (e) {
     console.warn("tidepool: failed to sync existing groups:", e);
+  }
+}
+
+// ============================================================================
+// Actions: executing what the engine decides (SPEC.md §5.4/§10). Per this
+// project's "engine decides, client executes" principle, none of the
+// functions below make any placement/naming/ordering decisions of their
+// own -- they only ever translate an already-decided plan into the
+// concrete Chrome API calls that realize it. Nothing here triggers a
+// request_organize/request_session_restore itself -- that's a caller's
+// job (currently nothing in the codebase does, on either the extension or
+// the Tauri app side; see CLAUDE.md) -- these only react once such a
+// plan/response actually arrives over the port.
+// ============================================================================
+
+// target_id -> tabId, the reverse of tabTargetIds. Built fresh on every
+// use rather than maintained incrementally -- these actions run
+// infrequently (an organize/restore response, not a per-event hot path),
+// so there's no reason to carry the bookkeeping cost of keeping a second
+// map in sync on every ack.
+function tabIdForTarget(targetId) {
+  for (const [tabId, tid] of tabTargetIds) {
+    if (tid === targetId) return tabId;
+  }
+  return undefined;
+}
+
+// Reconciles Chrome's live tab-group state with an `organize_plan`
+// response: creates/updates groups to match `plan.groups`, then ungroups
+// anything the plan no longer accounts for, then applies group order.
+// Three passes, in this order, because each depends on the previous
+// having already settled:
+//
+// 1. Membership + naming/color, per group.
+// 2. Ungrouping -- anything currently grouped whose target_id isn't in
+//    *any* group in the plan anymore. `organize.py`'s `evictions` field
+//    only covers relocations (target moved to a *different* group,
+//    already fully expressed by pass 1 grouping it there); a target the
+//    engine ungrouped entirely (`refiled`/`quick_lookup`) isn't in
+//    `evictions` or in any group's target_ids, so this pass is the only
+//    way that drop gets reflected in Chrome at all.
+// 3. Ordering -- only meaningful once membership from passes 1-2 has
+//    fully settled.
+//
+// Known, structural limitation: only targets this session already knows
+// a tabId for (i.e. present in `tabTargetIds`, learned from a focus-event
+// ack -- see the module doc comment on that map) can be acted on at all.
+// A target from a still-open tab this service worker instance hasn't
+// seen focused yet (right after a service-worker restart, per the
+// MV3-unload note at the bottom of this file) is silently skipped rather
+// than guessed at, same "only act on what's actually known" principle
+// `flushCurrentFocus`/`onRemoved` already apply elsewhere in this file.
+async function executeOrganizePlan(plan) {
+  const existingGroups = await chrome.tabGroups.query({});
+  const chromeGroupIdByName = new Map(existingGroups.map((g) => [g.title || "", g.id]));
+
+  const allPlannedTargetIds = new Set();
+  for (const group of plan.groups) {
+    for (const targetId of group.target_ids) allPlannedTargetIds.add(targetId);
+  }
+
+  // Pass 1: membership + naming/color.
+  for (const group of plan.groups) {
+    const tabIds = group.target_ids.map(tabIdForTarget).filter((id) => id !== undefined);
+
+    // An empty (or fully-unresolvable) group has nothing to create or
+    // update -- and nothing *to* update, since Chrome has no concept of
+    // an empty tab group at all (the last tab leaving one removes it
+    // automatically). This is also, from the execution side, the natural
+    // resolution of the "should an emptied group be deleted" open
+    // question CLAUDE.md flags: there is no Chrome-side group left to
+    // delete once membership hits zero, regardless of what the engine's
+    // own `groups` row still says.
+    if (tabIds.length === 0) continue;
+
+    let chromeGroupId = chromeGroupIdByName.get(group.name);
+    tabIds.forEach((id) => suppressGroupChangeForTabIds.add(id));
+    if (chromeGroupId !== undefined) {
+      await chrome.tabs.group({ tabIds, groupId: chromeGroupId });
+    } else {
+      chromeGroupId = await chrome.tabs.group({ tabIds });
+    }
+
+    suppressGroupEventForGroupIds.add(chromeGroupId);
+    await chrome.tabGroups.update(chromeGroupId, { title: group.name, color: group.color });
+    lastKnownGroupProps.set(chromeGroupId, { title: group.name, color: group.color });
+
+    engineGroupIdByChromeGroupId.set(chromeGroupId, group.id);
+    chromeGroupIdByEngineGroupId.set(group.id, chromeGroupId);
+  }
+
+  // Pass 2: ungroup anything the plan dropped entirely.
+  const liveTabs = await chrome.tabs.query({});
+  const liveTabById = new Map(liveTabs.map((t) => [t.id, t]));
+  for (const [tabId, targetId] of tabTargetIds) {
+    if (allPlannedTargetIds.has(targetId)) continue;
+    const tab = liveTabById.get(tabId);
+    if (!tab || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) continue;
+    suppressGroupChangeForTabIds.add(tabId);
+    await chrome.tabs.ungroup(tabId);
+  }
+
+  // Pass 3: order groups left-to-right by ascending `position`, moving
+  // each to the end of the window in that order -- moving group N to the
+  // end after groups 0..N-1 are already placed necessarily leaves them
+  // in the right relative order without needing to compute an exact tab
+  // index up front. Single-window only for now (no multi-window layout
+  // concept exists anywhere in this plan's shape yet); a group this
+  // session has no known Chrome id for (skipped in pass 1, or from
+  // before this service worker instance existed) is left wherever it is.
+  const orderedGroups = [...plan.groups].sort((a, b) => a.position - b.position);
+  for (const group of orderedGroups) {
+    const chromeGroupId = chromeGroupIdByEngineGroupId.get(group.id);
+    if (chromeGroupId === undefined) continue;
+    suppressGroupEventForGroupIds.add(chromeGroupId);
+    await chrome.tabGroups.move(chromeGroupId, { index: -1 });
+  }
+}
+
+// Session-tab restore (SPEC.md §10): reopens each tab from a
+// `session_restore_plan`. `plan.apps` (relaunching applications) is
+// handled entirely separately, on the Tauri app side
+// (`relaunch_app_by_bundle_id` in `app_sensor_macos.rs`/Saarang's
+// Windows equivalent) -- there is no channel today for this extension
+// and the Tauri app to coordinate on one shared restore action (both
+// only ever talk to the engine, never to each other), so this only ever
+// covers its own half of the plan.
+//
+// Known, structural limitation, not an extension-side bug: `plan.tabs`
+// entries carry `domain`, never a full URL -- `targets.url_hash` is the
+// only thing the schema stores for a tab's address (see
+// `engine/tidepool_engine/db.py`), by design, not an oversight this code
+// can work around. Restoring to `https://<domain>` is the best available
+// approximation with today's data -- it reopens the right site, not
+// necessarily the exact original page/path. Worth flagging to whoever
+// owns the schema if higher-fidelity restore ends up mattering; storing
+// a real URL alongside the hash is a schema/privacy tradeoff this file
+// has no business deciding on its own.
+async function executeSessionRestore(plan) {
+  for (const tab of plan.tabs || []) {
+    if (!tab.domain) continue;
+    await chrome.tabs.create({ url: `https://${tab.domain}`, active: false });
   }
 }
 
@@ -226,6 +409,106 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     target_id: targetId,
     ts: Date.now(),
   });
+});
+
+// Correction triggers (SPEC.md §5.1's "corrections become durable
+// rules," `rules.py` engine-side): the user manually overriding grouping,
+// color, or order in Chrome is exactly the "correction" signal
+// `rules.record_correction` already knows how to persist -- moved_tab,
+// recolored_group, reordered_group. All three are real, tested
+// engine-side; before this, nothing ever sent one.
+//
+// `set_closure_preference` (the fourth correction kind
+// `rules.record_correction` handles) has no listener here and can't: it
+// isn't a Chrome tab/group event at all, it's a user expressing "always
+// suggest" / "always protect" for a domain from a rundown UI action --
+// and no rundown UI exists yet (CLAUDE.md already documents this exact
+// gap on the engine side: "there's no rundown UI to express the
+// preference from"). Not something to fake a stand-in UI for here.
+//
+// **The shared limitation across all three listeners below**: every one
+// of moved_tab/recolored_group/reordered_group needs the engine's own
+// group_id, which this extension only ever learns from a real
+// organize_plan response (see `engineGroupIdByChromeGroupId` above) --
+// sync_groups's ack doesn't return ids, so a group this session has only
+// synced but never organized has no known engine group_id yet, and a
+// correction on it is skipped with a console warning rather than sent
+// with a guessed/missing id. In practice this resolves itself once
+// `executeOrganizePlan` has run at least once this session.
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.groupId === undefined) return;
+
+  if (suppressGroupChangeForTabIds.has(tabId)) {
+    suppressGroupChangeForTabIds.delete(tabId);
+    return;
+  }
+
+  // A tab leaving a group entirely (changeInfo.groupId ===
+  // TAB_GROUP_ID_NONE) has no corresponding correction kind to send --
+  // rules.py's moved_tab requires a real to_group, and there's no
+  // "ungrouped_tab" correction at all. Only a move *into* a group (or
+  // between groups) is representable.
+  if (changeInfo.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return;
+
+  const targetId = tabTargetIds.get(tabId);
+  const engineGroupId = engineGroupIdByChromeGroupId.get(changeInfo.groupId);
+  if (!targetId || !engineGroupId) {
+    console.warn(
+      "tidepool: skipping moved_tab correction, no known target_id/engine group_id yet for",
+      tabId,
+      changeInfo.groupId,
+    );
+    return;
+  }
+
+  send({ type: "correction", action: "moved_tab", target_id: targetId, to_group: engineGroupId });
+});
+
+chrome.tabGroups.onUpdated.addListener((group) => {
+  const previous = lastKnownGroupProps.get(group.id);
+  lastKnownGroupProps.set(group.id, { title: group.title, color: group.color });
+
+  if (suppressGroupEventForGroupIds.has(group.id)) {
+    suppressGroupEventForGroupIds.delete(group.id);
+    return;
+  }
+
+  // onUpdated fires for *any* property change (collapse/expand included)
+  // -- only an actual color change has a correction kind to report
+  // (rules.py has no rename correction at all, so a title-only change is
+  // deliberately not reported either).
+  if (!previous || previous.color === group.color) return;
+
+  const engineGroupId = engineGroupIdByChromeGroupId.get(group.id);
+  if (!engineGroupId) {
+    console.warn("tidepool: skipping recolored_group correction, no known engine group_id yet for", group.id);
+    return;
+  }
+
+  send({ type: "correction", action: "recolored_group", group_id: engineGroupId, color: group.color });
+});
+
+chrome.tabGroups.onMoved.addListener(async (group) => {
+  if (suppressGroupEventForGroupIds.has(group.id)) {
+    suppressGroupEventForGroupIds.delete(group.id);
+    return;
+  }
+
+  const engineGroupId = engineGroupIdByChromeGroupId.get(group.id);
+  if (!engineGroupId) {
+    console.warn("tidepool: skipping reordered_group correction, no known engine group_id yet for", group.id);
+    return;
+  }
+
+  // Same approximation as syncExistingGroups() above: a group's position
+  // isn't a direct Chrome API field, so it's read back as the lowest tab
+  // index among the group's own current members, right after the move.
+  const memberTabs = await chrome.tabs.query({ groupId: group.id });
+  if (memberTabs.length === 0) return;
+  const position = Math.min(...memberTabs.map((t) => t.index));
+
+  send({ type: "correction", action: "reordered_group", group_id: engineGroupId, position });
 });
 
 // "Reopen" (one of the events.kind values in SPEC.md §4.1, used by the
