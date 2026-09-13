@@ -1068,51 +1068,77 @@ surfaced in `rundown.py`'s response. Both new `targets` columns
 the allowlist picker is UI/onboarding work that doesn't exist yet.
 9 new tests (155 total, all passing).
 
+**§8.4 the learned-about-you ledger is done.** `ledger.py`'s
+`build_ledger`/`delete_ledger_entry`, wired as `request_ledger`/
+`delete_ledger_entry`. Deliberately scoped to *generalizable* rules and
+profile-level adaptive behavior, not every individual Tier 0
+correction — a pinned or manually-grouped tab is already visible to the
+user directly (it's just sitting there, correctly placed), so listing
+every one would turn "provable in three seconds" into an unreadable
+dump. What actually needs surfacing is the *invisible* stuff that
+shapes future, not-yet-seen behavior: `domain_group` rules, `domain_closure`
+`"protect"` entries (`"suggest"` never appears — `rules.py`'s
+UI-exposure decision), corrections to an *engine-created* group's
+position/color (`groups.source = 'engine'`, deliberately excluding
+Tier 0 bootstrap groups — capturing a group the user already built in
+Chrome isn't the engine inferring anything, it's just recording what
+was already true), and the two adaptive thresholds (`rules.py`'s
+reorder-freeze, `observations.py`'s reopen-bookmark threshold), shown
+only once they've actually diverged from the shared default. Deletion
+is real, not cosmetic: a rule is actually removed; a group's Tier 0
+flag is cleared without touching its current position/color (routed
+around `db.update_group_position`/`update_group_color`, which always
+overwrite the value itself — a raw flag-only `UPDATE` was needed
+instead); a threshold resets its underlying counter to 0, handing the
+profile back the default behavior. 14 new tests (169 total, all
+passing).
+
 **Still not started**: §8.1 (resource cost — blocked on app-side
 sensors sending real process data, same gap as `rundown.py`'s
-`resource_cost`), §8.3 (context-split detection), §8.4 (the
-learned-about-you ledger), and the notification-delivery/rate-limiting
-layer described in §8's own intro — `notification_settings`/
-`notification_rate_limit` exist in the schema but nothing reads or
-writes them, and there's a real, unsolved architecture gap underneath
-that: bridge 2's server only ever responds to a request on the same
-connection — there's no mechanism yet for the engine to *push* an
-unprompted message to a connected client, which real notification
-delivery would need.
+`resource_cost`), §8.3 (context-split detection), and the
+notification-delivery/rate-limiting layer described in §8's own intro —
+`notification_settings`/`notification_rate_limit` exist in the schema
+but nothing reads or writes them, and there's a real, unsolved
+architecture gap underneath that: bridge 2's server only ever responds
+to a request on the same connection — there's no mechanism yet for the
+engine to *push* an unprompted message to a connected client, which
+real notification delivery would need.
 
 ### Next steps (engine track), in order
 
-`dock_order`/quit-candidate work (previously top of this list) is done
-— see above.
+`dock_order`/quit-candidate work and the learned-about-you ledger
+(previously top of this list) are both done — see above.
 
-1. **§8.4 the learned-about-you ledger** — no blockers. SPEC.md calls
-   it "the single most persuasive artifact in the product"; mostly a
-   read/aggregation job over rule/correction state already built
-   (`rules.py`'s domain rules and closure preferences, Tier 0 flags).
-2. **§8.3 context-split detection** — no blockers, reuses
+1. **§8.3 context-split detection** — no blockers, reuses
    `clustering.py`'s connected-components approach (finding two dense,
    near-disconnected clusters instead of merging small ones).
-3. **Deep clean mode** — recorded decision (see above), zero
+2. **Deep clean mode** — recorded decision (see above), zero
    implementation. No longer blocked (`request_organize`/
    `request_rundown` are both stable now, which was the explicit gate)
-   but lower urgency than 1-2 above.
-4. **Notification delivery** — bigger and riskier than the above: a
+   but lower urgency than 1 above.
+3. **Notification delivery** — bigger and riskier than the above: a
    real, unsolved architecture gap underneath it (bridge 2's server
    only ever responds to a request on the same connection; no
    mechanism yet for the engine to push an unprompted message to a
    connected client).
-5. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
+4. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
    neither sensor sends real memory/CPU data, and that capability isn't
    in either cofounder's current task list. Parked until that changes.
-6. **Decide the empty-group question above** before the extension is
-   given code to execute `organize_plan` responses.
-7. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+5. **The empty-group question, downgraded but not fully closed** — Lane
+   2's `organize_plan` execution (see "Extension-side execution" below)
+   resolved the user-facing half: Chrome has no concept of an empty tab
+   group, so a plan group with no members just has nothing to create or
+   update, visually. The engine's own `groups` row for it still isn't
+   deleted, though — a real, still-open data-hygiene question (does a
+   long-empty engine-side row ever get cleaned up), just no longer
+   blocking anything visible.
+6. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
    for v1 per SPEC.md, both blocked on accessibility-API work in the
    app-side sensors (not the engine track itself) that doesn't exist
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-8. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+7. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity
    entry above). Title/domain matching is a deliberate interim stand-in,

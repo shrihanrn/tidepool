@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, observations, organize, rules, rundown, scoring, sessions
+from . import db, graph, hashing, ledger, observations, organize, rules, rundown, scoring, sessions
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -208,9 +208,10 @@ def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[
 # responds honestly rather than silently no-opping.
 # request_organize/request_rundown/request_sessions/
 # request_session_restore used to be here too; all four are wired now,
-# alongside request_observations/resolve_observation (§8.2, new message
-# names not in the migration doc's original literal list -- message
-# shapes are explicitly marked OPEN there, refine during implementation).
+# alongside request_observations/resolve_observation (§8.2) and
+# request_ledger/delete_ledger_entry (§8.4) -- all new message names not
+# in the migration doc's original literal list -- message shapes are
+# explicitly marked OPEN there, refine during implementation).
 _NOT_YET_IMPLEMENTED = {
     "set_notification_setting": "notification settings not implemented yet",
     "set_preference": "preferences not implemented yet",
@@ -253,6 +254,15 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
         if not observation_id or not resolution:
             return {"type": "error", "message": "resolve_observation needs observation_id and resolution"}
         return observations.resolve_observation(conn, profile_id, observation_id, resolution, db.now_ms())
+
+    if msg_type == "request_ledger":
+        return {"type": "ledger", "entries": ledger.build_ledger(conn, profile_id)}
+
+    if msg_type == "delete_ledger_entry":
+        entry_id = message.get("entry_id")
+        if not entry_id:
+            return {"type": "error", "message": "delete_ledger_entry needs entry_id"}
+        return ledger.delete_ledger_entry(conn, profile_id, entry_id)
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}

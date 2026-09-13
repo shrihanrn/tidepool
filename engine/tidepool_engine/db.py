@@ -657,3 +657,24 @@ def upsert_rule(conn: sqlite3.Connection, profile_id: str, kind: str, pattern: s
         )
     conn.commit()
     return rule_id
+
+
+def list_rules(conn: sqlite3.Connection, profile_id: str, kind: str) -> list[sqlite3.Row]:
+    """All rules of one kind for a profile -- unlike find_rule (one
+    exact pattern lookup), this is for enumerating every learned rule
+    of a kind, e.g. ledger.py listing every domain_group rule that
+    exists, not just checking one specific domain.
+    """
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT * FROM rules WHERE profile_id = ? AND kind = ? ORDER BY created_at ASC", (profile_id, kind)
+    ).fetchall()
+    conn.row_factory = None
+    return rows
+
+
+def delete_rule(conn: sqlite3.Connection, profile_id: str, kind: str, pattern: str) -> None:
+    conn.execute(
+        "DELETE FROM rules WHERE profile_id = ? AND kind = ? AND pattern = ?", (profile_id, kind, pattern)
+    )
+    conn.commit()
