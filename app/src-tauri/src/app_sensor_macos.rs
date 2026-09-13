@@ -1,10 +1,21 @@
-//! macOS application focus/idle observation (SPEC.md §9.1; CLAUDE.md
-//! "Build order" step 2). Watches which application currently has
-//! OS-level foreground focus and how long the user has gone without
-//! keyboard/mouse input, and reports focus/idle events to the engine over
-//! bridge 2 -- the same event shape and flush-on-switch pattern
-//! `extension/background.js` and the Windows `app_sensor.rs` (see
-//! CLAUDE.md's "The Windows app sensor") already use.
+//! macOS application observation and execution (SPEC.md §9.1/§10;
+//! CLAUDE.md "Build order" step 2 and "Remaining v1 work division" ->
+//! Mukil's Lane 1). Two halves, both macOS/Cocoa, both living here rather
+//! than split into more files, mirroring Saarang's Windows
+//! `app_sensor.rs` being home to both halves on that platform too:
+//!
+//! - **Observation** (below): watches which application has OS-level
+//!   foreground focus and how long the user has gone without
+//!   keyboard/mouse input, and reports focus/idle events to the engine
+//!   over bridge 2 -- the same event shape and flush-on-switch pattern
+//!   `extension/background.js` and the Windows `app_sensor.rs` (see
+//!   CLAUDE.md's "The Windows app sensor") already use.
+//! - **Actions** (bottom of this file): Dock reordering, allowlisted
+//!   graceful quit, and app relaunch-by-bundle-id -- the OS-mechanical
+//!   execution side of §9.1/§10, built against synthetic/hardcoded input
+//!   for now since the engine fields that will drive them for real
+//!   (`dock_order`, quit-candidate identification) don't exist yet. See
+//!   that section's own doc comment for specifics.
 //!
 //! Focus changes are detected via `NSWorkspace`'s
 //! `didActivateApplicationNotification`, not by polling the frontmost
@@ -55,9 +66,9 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceOpenConfiguration, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{ns_string, NSDistributedNotificationCenter, NSNotification, NSOperationQueue};
+use objc2_foundation::{ns_string, NSDistributedNotificationCenter, NSNotification, NSOperationQueue, NSString};
 
 // Must match tidepool_engine.bridge.HOST/PORT exactly -- same duplication
 // the Windows sensor and native_host.rs already carry, for the same
@@ -537,4 +548,184 @@ pub fn spawn() {
     // long as the observer stays registered (i.e. for the app's
     // lifetime), so it's safe to let these local `RcBlock` handles drop
     // here without deregistering anything.
+}
+
+// ============================================================================
+// Actions (SPEC.md §9.1/§10) -- Dock reordering, allowlisted graceful
+// quit, and app relaunch-by-bundle-id.
+//
+// Per this project's "engine decides, client executes" principle (see
+// CLAUDE.md), none of these three functions decide *what* to reorder,
+// quit, or relaunch -- that's the engine's job (`dock_order`, a
+// quit-candidate check, and `session_restore_plan.apps` respectively).
+// `dock_order` and quit-candidate identification don't exist engine-side
+// yet, so the first two are built and manually verified against
+// synthetic/hardcoded input, exactly like Saarang's identical Windows
+// items -- there is deliberately no caller anywhere in this codebase yet
+// wiring real engine output into them. Nothing here is spawned from
+// `spawn()`/called from `lib.rs` yet for the same reason: there's nothing
+// real to react to until the engine side lands.
+// ============================================================================
+
+/// Placeholder-only: the real allowlist is a UI/onboarding concept
+/// (SPEC.md §9.1 -- "user explicitly picks, once during setup, which
+/// applications are quittable") that doesn't exist yet. This exists so
+/// `request_graceful_quit` has *something* to check against in the
+/// meantime, same as Saarang's identical placeholder on Windows -- swap
+/// for the real onboarding-driven allowlist once the UI track ships it.
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+const PLACEHOLDER_QUIT_ALLOWLIST: &[&str] = &["com.apple.TextEdit", "com.apple.calculator"];
+
+/// Requests a graceful quit of every running instance of `bundle_id`, if
+/// and only if it's on `PLACEHOLDER_QUIT_ALLOWLIST`. Uses
+/// `NSRunningApplication.terminate()`, never `forceTerminate()` -- per
+/// SPEC.md §9.1, "always request a graceful quit, never force-quit...
+/// this is a hard requirement, not a nice-to-have," since a graceful quit
+/// lets the application itself prompt to save unsaved work, exactly the
+/// way choosing Quit from the Dock/menu bar would. `terminate()` returns
+/// whether the *request* was sent, not whether the app actually quit (it
+/// may still show a save-changes dialog and the user can cancel) --
+/// that's real, intended behavior of a graceful quit, not something to
+/// paper over.
+///
+/// Returns `Err` if `bundle_id` isn't on the allowlist (nothing is
+/// touched) or if it isn't currently running; `Ok(count)` with how many
+/// running instances were sent a terminate request otherwise (almost
+/// always 0 or 1 in practice, but `NSRunningApplication` doesn't rule out
+/// more).
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+pub fn request_graceful_quit(bundle_id: &str) -> Result<usize, String> {
+    if !PLACEHOLDER_QUIT_ALLOWLIST.contains(&bundle_id) {
+        return Err(format!("{bundle_id} is not on the (placeholder) quit allowlist"));
+    }
+
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
+    if running.is_empty() {
+        return Err(format!("{bundle_id} is not currently running"));
+    }
+
+    let mut requested = 0;
+    for app in running.iter() {
+        if app.terminate() {
+            requested += 1;
+        }
+    }
+    Ok(requested)
+}
+
+/// Launches (or, per `openApplicationAtURL_configuration_completionHandler`'s
+/// own semantics, activates if already running) the application
+/// identified by `bundle_id`. Used for §10 session restore --
+/// `session_restore_plan.apps` entries carry `app_bundle_id` directly
+/// (see `engine/tidepool_engine/sessions.py`'s `build_session_restore_plan`),
+/// which is exactly this sensor's own target-identity field for `app`-kind
+/// targets (see `AppIdentity` above), so no translation is needed between
+/// what the engine stored and what this function takes.
+///
+/// Uses the modern, non-deprecated `openApplicationAtURL:configuration:
+/// completionHandler:` rather than the older bundle-id-direct
+/// `launchAppWithBundleIdentifier:...` (deprecated in current AppKit) --
+/// resolving the bundle id to a URL first via
+/// `URLForApplicationWithBundleIdentifier` is one extra step for code
+/// that isn't on any hot path.
+///
+/// Fire-and-forget: passes no completion handler, so this returns as soon
+/// as the launch request is sent, not once the app has actually finished
+/// launching -- matches every other "request, don't wait" action in this
+/// file (`request_graceful_quit` above behaves the same way).
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+pub fn relaunch_app_by_bundle_id(bundle_id: &str) -> Result<(), String> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let url = workspace
+        .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))
+        .ok_or_else(|| format!("no installed application found for bundle id {bundle_id}"))?;
+    let configuration = NSWorkspaceOpenConfiguration::new();
+    workspace.openApplicationAtURL_configuration_completionHandler(&url, &configuration, None);
+    Ok(())
+}
+
+/// Absolute path to the current user's Dock preferences plist -- the
+/// backing store for Dock icon order, read/written directly since there
+/// is no public API for reordering Dock icons at all (this is the same
+/// mechanism long-standing community tools like `dockutil` use, not a
+/// private-framework workaround). `killall Dock` after writing makes the
+/// running Dock process re-read this file immediately; without it, the
+/// change would only take effect on next login. Restarting the Dock
+/// process is a cosmetic, momentary flicker of the Dock itself (a system
+/// process that always immediately relaunches) -- no user application is
+/// touched by this.
+fn dock_plist_path() -> Result<String, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
+    Ok(format!("{home}/Library/Preferences/com.apple.dock.plist"))
+}
+
+/// Reorders the Dock's pinned/running app icons so that every bundle id
+/// in `desired_order` appears, in that relative order, using exactly the
+/// index slots those same bundle ids already occupy in the Dock today.
+/// Every other icon -- anything not named in `desired_order` -- keeps its
+/// exact current slot untouched. This *is* the mechanical form of SPEC.md
+/// §9.1's "manually-positioned items are Tier 0 and never auto-moved":
+/// the engine's real `dock_order` (once it exists) is expected to simply
+/// omit Tier 0 items from its list, and this function's job is only to
+/// never touch anything it wasn't told about -- it has no Tier 0 concept
+/// of its own, same "engine decides, client executes" split as
+/// `request_graceful_quit`'s allowlist check happening inside this file
+/// rather than the decision of who's *eligible* to quit.
+///
+/// Fully reversible (SPEC.md §9.1: "fully reversible, same decay-based
+/// sort as tab groups") -- calling this again with the previous order
+/// (or the inverse permutation) undoes it exactly, since it's a pure
+/// reordering of existing icons, never an add or a remove.
+///
+/// Bundle ids in `desired_order` that aren't currently pinned in the Dock
+/// are silently ignored (there's no slot for them to occupy); this is
+/// deliberately permissive rather than an error, since the caller
+/// (eventually the engine's `dock_order`) has no reliable way to know
+/// exactly what's pinned on this machine right now.
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+pub fn reorder_dock(desired_order: &[String]) -> Result<(), String> {
+    let path = dock_plist_path()?;
+    let mut root = plist::Value::from_file(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+
+    let apps = root
+        .as_dictionary_mut()
+        .ok_or_else(|| "Dock plist root is not a dictionary".to_string())?
+        .get_mut("persistent-apps")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| "Dock plist has no persistent-apps array".to_string())?;
+
+    let bundle_id_of = |entry: &plist::Value| -> Option<String> {
+        entry.as_dictionary()?.get("tile-data")?.as_dictionary()?.get("bundle-identifier")?.as_string().map(String::from)
+    };
+
+    // The index slots (in current Dock order) that hold a bundle id we
+    // were asked to reorder -- everything else is left exactly alone.
+    let matching_slots: Vec<usize> =
+        (0..apps.len()).filter(|&i| bundle_id_of(&apps[i]).is_some_and(|id| desired_order.contains(&id))).collect();
+
+    // The actual entries at those slots, re-sorted to match
+    // `desired_order`'s relative order (entries for a bundle id not
+    // currently pinned are simply absent from `matching_slots`, per the
+    // "silently ignored" behavior documented above).
+    let mut reordered_entries: Vec<plist::Value> = matching_slots.iter().map(|&i| apps[i].clone()).collect();
+    reordered_entries.sort_by_key(|entry| {
+        let id = bundle_id_of(entry).unwrap_or_default();
+        desired_order.iter().position(|d| *d == id).unwrap_or(usize::MAX)
+    });
+
+    for (&slot, entry) in matching_slots.iter().zip(reordered_entries.into_iter()) {
+        apps[slot] = entry;
+    }
+
+    root.to_file_binary(&path).map_err(|e| format!("failed to write {path}: {e}"))?;
+
+    // The Dock relaunches itself automatically and near-instantly; this
+    // is the standard way every Dock-editing tool applies a change
+    // without requiring the user to log out and back in.
+    std::process::Command::new("killall")
+        .arg("Dock")
+        .status()
+        .map_err(|e| format!("failed to restart Dock: {e}"))?;
+
+    Ok(())
 }

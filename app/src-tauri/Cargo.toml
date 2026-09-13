@@ -85,6 +85,11 @@ objc2-foundation = { version = "0.3", features = [
     "NSDistributedNotificationCenter",
 ] }
 block2 = "0.6"
+# Dock reordering (SPEC.md §9.1) reads/writes com.apple.dock.plist
+# directly -- there is no public API for reordering Dock icons at all.
+# Already pulled in transitively (tauri-build uses it for Info.plist
+# generation), pinned to the same resolved version.
+plist = "1.10"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
