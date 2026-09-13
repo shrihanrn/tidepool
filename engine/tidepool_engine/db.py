@@ -8,6 +8,12 @@ line-for-line if anyone needs to check the port was faithful.
 describes rolling old events into "daily aggregates per target_id
 (focus seconds, visit count)" without pinning down the exact shape. This
 is that shape, unchanged from the original Rust decision.
+
+``groups`` is also not in SPEC.md §4.1 verbatim -- the spec has
+`targets.group_id` but never defines a table for it to reference. Added
+here (see CLAUDE.md's "design decisions made ahead of building them" for
+the reasoning) to hold a group's name, color, and position, since none of
+that has anywhere to live otherwise.
 """
 
 from __future__ import annotations
@@ -199,6 +205,29 @@ CREATE TABLE IF NOT EXISTS event_daily_rollups (
     visit_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, target_id, day)
 );
+
+-- Not in SPEC.md §4.1 verbatim -- see module doc comment above.
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    name TEXT NOT NULL,
+    color TEXT,
+    position INTEGER NOT NULL DEFAULT 0,
+    -- Tier 0 (SPEC.md §5.1): a manually positioned/colored group is
+    -- never auto-reordered or auto-recolored again, same rule already
+    -- applied to manually-grouped tabs.
+    manually_positioned INTEGER NOT NULL DEFAULT 0,
+    manually_colored INTEGER NOT NULL DEFAULT 0,
+    -- 'user' = captured via the Tier 0 bootstrap (a group the user made
+    -- in Chrome before Tidepool ever touched anything); 'engine' = this
+    -- process created it. Distinct from the manually_* flags: a user
+    -- group is always Tier 0, but an engine-created group only becomes
+    -- Tier 0 for a given attribute once the user corrects it once.
+    source TEXT NOT NULL DEFAULT 'engine',
+    created_at INTEGER NOT NULL,
+    last_focused_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_groups_profile ON groups(profile_id);
 """
 
 
@@ -311,3 +340,93 @@ def insert_event(
     )
     conn.commit()
     return cursor.lastrowid
+
+
+@dataclass
+class GroupInput:
+    name: str
+    color: Optional[str] = None
+    position: int = 0
+    manually_positioned: bool = False
+    manually_colored: bool = False
+    source: str = "engine"  # 'user' (Tier 0 bootstrap) | 'engine'
+
+
+def create_group(conn: sqlite3.Connection, profile_id: str, group: GroupInput) -> str:
+    """Always creates a new row -- unlike upsert_target, there's no
+    natural key to dedupe on here. Matching "is this the same group I
+    saw last time" (e.g. across a browser restart, where Chrome's own
+    group ids are only stable for the session) is Tier 0 bootstrap logic
+    that lives above this function, not something create_group decides.
+    """
+    group_id = str(uuid.uuid4())
+    now = now_ms()
+    conn.execute(
+        """
+        INSERT INTO groups (
+            id, profile_id, name, color, position,
+            manually_positioned, manually_colored, source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            group_id,
+            profile_id,
+            group.name,
+            group.color,
+            group.position,
+            int(group.manually_positioned),
+            int(group.manually_colored),
+            group.source,
+            now,
+        ),
+    )
+    conn.commit()
+    return group_id
+
+
+def update_group_position(
+    conn: sqlite3.Connection, profile_id: str, group_id: str, position: int, manually_positioned: Optional[bool] = None
+) -> None:
+    """manually_positioned=None leaves the existing flag untouched -- an
+    engine-driven reorder (e.g. recency-based, §5.6) must not accidentally
+    clear a Tier 0 flag a prior user correction already set. Pass
+    manually_positioned=True explicitly when this call *is* the user's
+    correction.
+    """
+    if manually_positioned is None:
+        conn.execute(
+            "UPDATE groups SET position = ? WHERE profile_id = ? AND id = ?",
+            (position, profile_id, group_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE groups SET position = ?, manually_positioned = ? WHERE profile_id = ? AND id = ?",
+            (position, int(manually_positioned), profile_id, group_id),
+        )
+    conn.commit()
+
+
+def update_group_color(
+    conn: sqlite3.Connection, profile_id: str, group_id: str, color: str, manually_colored: Optional[bool] = None
+) -> None:
+    """Same manually_colored=None convention as update_group_position."""
+    if manually_colored is None:
+        conn.execute(
+            "UPDATE groups SET color = ? WHERE profile_id = ? AND id = ?",
+            (color, profile_id, group_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE groups SET color = ?, manually_colored = ? WHERE profile_id = ? AND id = ?",
+            (color, int(manually_colored), profile_id, group_id),
+        )
+    conn.commit()
+
+
+def list_groups(conn: sqlite3.Connection, profile_id: str) -> list[sqlite3.Row]:
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT * FROM groups WHERE profile_id = ? ORDER BY position ASC", (profile_id,)
+    ).fetchall()
+    conn.row_factory = None
+    return rows

@@ -233,6 +233,45 @@ implemented, not this ordering:
 Don't jump ahead to UI or engine scoring work without checking whether
 the data it would depend on is actually being logged yet.
 
+### Design decisions made ahead of building them (step 3 continuation)
+
+Recorded here so they don't get lost between when they were decided and
+when the corresponding code actually gets written:
+
+- **A `groups` table needs adding to the schema.** `SPEC.md` §4.1 has
+  `targets.group_id` but no actual table to hold a group's name, color,
+  or position — nothing to reference. Not a spec violation to add, same
+  category of departure as `event_daily_rollups` (§4.2).
+- **Tier 0 bootstrap.** The moment the extension connects, read Chrome's
+  *existing* tab groups (name, color, order, membership) via
+  `chrome.tabGroups`/`chrome.tabs` and persist them as Tier 0 (manually
+  grouped, never auto-moved) — before any behavioral data exists. This
+  needs a new bridge message type (extend the protocol, per the migration
+  doc's own "extend message types as implementation surfaces gaps").
+- **Content signal is a gap-filler, never an override.** Domain-based
+  grouping (Tier 1) and embeddings (Tier 2) only apply to a target with
+  weak/no existing co-occurrence signal. The moment real behavioral
+  signal exists for that target, the graph wins outright. This is a
+  deliberate reading *against* `SPEC.md` §5.1's literal tier-authority
+  ordering (which states Tier 1 outranks Tier 2 unconditionally) —
+  decided explicitly to preserve the "behavior beats content" positioning
+  that's the actual point of the product. If this ever needs revisiting,
+  that's the tension to re-examine.
+- **Color and group-order preferences are corrections-become-rules too.**
+  Not just tab placement. A manual recolor or a manual reorder should
+  persist as a new `rules` kind, the same mechanism already planned for
+  tab-placement corrections — no new architecture, just new rule kinds.
+- **A tab with no real signal shouldn't be forced into a group at all.**
+  This refines §5.4's "weak everywhere → refile from scratch" case: if a
+  target is *also* low-scoring and effectively single-visit (the "opened
+  it for a quick lookup and forgot to close it" pattern), it should skip
+  grouping entirely and go straight to the rundown as a closure
+  candidate — not get relocated into some new or default group, which
+  just moves the clutter rather than resolving it. Exact thresholds for
+  "low-scoring/single-visit" are intentionally undecided — pick something
+  simple when this gets built, tune later, same as `SWITCH_WINDOW_MS` and
+  `DEFAULT_HALF_LIFE_DAYS`.
+
 ## Current status
 
 Step 1 is implemented and verified live on the **current, post-migration
