@@ -41,7 +41,8 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, SetTimer,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT,
+    TranslateMessage, CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::PWSTR;
 
@@ -67,6 +68,11 @@ const MIN_FOCUS_DURATION_MS: i64 = 750;
 // How long with no keyboard/mouse input before the user counts as idle.
 // Untuned starting point, not a measured threshold.
 const IDLE_THRESHOLD_MS: u32 = 3 * 60 * 1000;
+
+// Chrome-family processes whose window title reflects the active tab
+// (see "Tab-like signal from title changes" below). Lowercase, matched
+// against the process exe's file name only.
+const BROWSER_EXE_NAMES: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe"];
 
 struct EngineClient {
     reader: BufReader<TcpStream>,
@@ -133,6 +139,32 @@ fn idle_duration_ms() -> u32 {
     }
 }
 
+/// A window's current title text, or None if it has none (some windows
+/// legitimately don't).
+fn window_title(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut title_buf = [0u16; 512];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        if title_len > 0 {
+            Some(String::from_utf16_lossy(&title_buf[..title_len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether `exe_path` looks like one of the Chrome-family browsers whose
+/// window title reflects the active tab (see "Tab-like signal from
+/// title changes" below) -- matched on the exe's file name only, case
+/// insensitive, since the rest of the path varies by install location.
+fn is_browser_exe(exe_path: &str) -> bool {
+    exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .map(|file_name| BROWSER_EXE_NAMES.contains(&file_name.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
 /// The process behind the OS-level foreground window right now, and its
 /// window title. None if there's no foreground window or the process
 /// couldn't be queried (e.g. a protected system process) -- skip that
@@ -159,13 +191,7 @@ fn foreground_app() -> Option<AppIdentity> {
         queried.ok()?;
         let exe_path = String::from_utf16_lossy(&path_buf[..size as usize]);
 
-        let mut title_buf = [0u16; 512];
-        let title_len = GetWindowTextW(hwnd, &mut title_buf);
-        let title = if title_len > 0 {
-            String::from_utf16_lossy(&title_buf[..title_len as usize])
-        } else {
-            exe_path.clone()
-        };
+        let title = window_title(hwnd).unwrap_or_else(|| exe_path.clone());
 
         Some(AppIdentity { exe_path, title })
     }
@@ -244,28 +270,88 @@ fn flush_and_switch(state: &mut SensorState, new_app: Option<AppIdentity>, now: 
     state.focus_started_at = Some(now);
 }
 
-/// `SetWinEventHook` callback for `EVENT_SYSTEM_FOREGROUND`. Called by
+/// Tab-like signal from title changes: real per-tab tracking needs the
+/// extension (URL, real target identity), which this machine can't run
+/// (see the Sept 2026 discussion this was scoped from). But Chrome's
+/// window title always reflects whichever tab is active, and the sensor
+/// already watches title text (`AppIdentity.title`) -- so a title change
+/// on the browser's own foreground window, while it stays foreground, is
+/// treated as a switch the same way a real foreground-window change is:
+/// flush the dwell time accumulated under the old title, start a fresh
+/// period under the new one. `target_id` for `app` kind is keyed on
+/// `app_bundle_id` alone (see bridge.py's `_resolve_target`), so this
+/// never creates a distinct target per tab -- it's a finer slice of
+/// dwell time *within* the one Chrome target, not real tab identity.
+///
+/// Known noise source, not yet mitigated: pages that rewrite their own
+/// title on a timer (a live unread count, a countdown) fire this just as
+/// often as a real tab switch, and each one resets `focus_started_at`.
+/// `MIN_FOCUS_DURATION_MS` already drops any slice under the noise floor
+/// with no event sent (same as a real alt-tab blip) -- but unlike a real
+/// blip, a title that flaps faster than that threshold indefinitely
+/// would never accumulate enough to log at all, silently losing that
+/// dwell time rather than just rounding it away. Worth revisiting if
+/// real data shows this happening.
+fn handle_title_change(state: &mut SensorState, hwnd: HWND, idobject: i32, idchild: i32) {
+    // EVENT_OBJECT_NAMECHANGE fires for lots of UI that isn't a window's
+    // own title (menu items, list entries, etc.) -- OBJID_WINDOW +
+    // CHILDID_SELF is what narrows it to "this window's title text
+    // changed", the same filter MSAA consumers use for this purpose.
+    if idobject != OBJID_WINDOW.0 || idchild as u32 != CHILDID_SELF {
+        return;
+    }
+    let Some(current) = state.current_app.clone() else {
+        return;
+    };
+    if !is_browser_exe(&current.exe_path) {
+        return;
+    }
+    // Ignore title changes on windows that aren't actually in front right
+    // now (e.g. a background browser window updating its own title).
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return;
+    }
+    let Some(new_title) = window_title(hwnd) else {
+        return;
+    };
+    if new_title == current.title {
+        return;
+    }
+    let new_app = AppIdentity { exe_path: current.exe_path.clone(), title: new_title };
+    flush_and_switch(state, Some(new_app), now_ms());
+}
+
+/// `SetWinEventHook` callback, registered for both `EVENT_SYSTEM_FOREGROUND`
+/// and `EVENT_OBJECT_NAMECHANGE` (see `spawn()`). The former is called by
 /// Windows the instant the foreground window changes -- this is what
 /// gives durations real second/sub-second precision instead of being
-/// rounded to a poll interval.
+/// rounded to a poll interval. The latter feeds `handle_title_change`
+/// above.
 unsafe extern "system" fn win_event_proc(
     _hwineventhook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
-    _idobject: i32,
-    _idchild: i32,
+    event: u32,
+    hwnd: HWND,
+    idobject: i32,
+    idchild: i32,
     _ideventthread: u32,
     _dwmseventtime: u32,
 ) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
-        // While idle, foreground churn (e.g. another app raising itself
-        // with no user input at all) is ignored -- idle-resume below is
-        // what re-syncs to reality, so this doesn't attribute anything
-        // to a nobody-was-attending gap.
+        // While idle, foreground/title churn (e.g. another app raising
+        // itself, or a background tab's title updating, with no user
+        // input at all) is ignored -- idle-resume below is what re-syncs
+        // to reality, so this doesn't attribute anything to a
+        // nobody-was-attending gap.
         if state.idle {
             return;
         }
+
+        if event == EVENT_OBJECT_NAMECHANGE {
+            handle_title_change(&mut state, hwnd, idobject, idchild);
+            return;
+        }
+
         let now = now_ms();
         let new_app = foreground_app();
         if new_app == state.current_app {
@@ -344,6 +430,26 @@ pub fn spawn() {
             return;
         }
 
+        // Feeds handle_title_change's tab-like signal (see there). Best
+        // effort: if this fails to install, the sensor still runs fine
+        // without it -- app-level focus tracking doesn't depend on it.
+        let name_change_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if name_change_hook.is_invalid() {
+            eprintln!(
+                "tidepool: app sensor failed to install the title-change hook; browser tab-switch signal disabled"
+            );
+        }
+
         // A NULL-hwnd timer with a TimerProc: WM_TIMER still lands on
         // this thread's message queue with no window attached, and
         // DispatchMessage calls the TimerProc directly for it instead of
@@ -361,5 +467,8 @@ pub fn spawn() {
         }
 
         let _ = unsafe { UnhookWinEvent(hook) };
+        if !name_change_hook.is_invalid() {
+            let _ = unsafe { UnhookWinEvent(name_change_hook) };
+        }
     });
 }

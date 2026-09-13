@@ -548,19 +548,25 @@ exists in code yet.
 ## The Windows app sensor
 
 `app/src-tauri/src/app_sensor.rs` (Windows-only, `#[cfg(windows)]`,
-spawned from `run()` in `lib.rs` alongside `spawn_engine()`) polls every
-2 seconds via raw Win32 calls (the `windows` crate — Microsoft's own
-maintained bindings, already pulled in transitively by Tauri/wry, so no
-new unmaintained dependency): `GetForegroundWindow` +
-`GetWindowThreadProcessId` + `QueryFullProcessImageNameW` for which
-process/window currently has focus, and `GetLastInputInfo` for
-system-wide keyboard/mouse idle time. On every foreground change it
-flushes the previous app's dwell time as a `focus` event (mirroring
-`extension/background.js`'s flush-on-switch pattern for tabs exactly);
-after 3 minutes with no input it flushes the current app and sends a
-`idle` event, then starts a fresh focus period whenever input resumes.
-Both thresholds (poll interval, idle threshold) are untuned starting
-points, same spirit as `background.js`'s `MIN_FOCUS_DURATION_MS`.
+spawned from `run()` in `lib.rs` alongside `spawn_engine()`) uses the
+`windows` crate (Microsoft's own maintained bindings, already pulled in
+transitively by Tauri/wry, so no new unmaintained dependency) to watch
+`EVENT_SYSTEM_FOREGROUND` via `SetWinEventHook` — Windows calls back the
+instant the foreground window actually changes, so dwell durations are
+bounded by real event timestamps, not by polling granularity (an earlier
+version of this file polled `GetForegroundWindow` every 2s; that's why
+early test data showed suspiciously round 2.0s/4.0s durations). Process
+identity comes from `GetWindowThreadProcessId` +
+`QueryFullProcessImageNameW`; idle detection has no equivalent OS event,
+so `GetLastInputInfo` is still polled on a short timer (`IDLE_POLL_INTERVAL_MS`)
+purely to notice idle transitions, decoupled from focus-switch accuracy.
+On every foreground change it flushes the previous app's dwell time as a
+`focus` event (mirroring `extension/background.js`'s flush-on-switch
+pattern for tabs exactly); after 3 minutes with no input it flushes the
+current app and sends an `idle` event, then starts a fresh focus period
+whenever input resumes. Both thresholds (idle poll interval, idle
+threshold) are untuned starting points, same spirit as `background.js`'s
+`MIN_FOCUS_DURATION_MS`.
 
 It contains its own small `EngineClient` (TCP, newline-delimited JSON,
 one request per response) — a deliberate duplicate of the one in
@@ -579,3 +585,29 @@ Tidepool itself) are unaffected. Verified working end-to-end: engine
 running standalone, the built app spawned, real focus switches across
 Explorer/Chrome/Notepad/Calculator produced real `app`-kind rows with
 correct titles and durations in `events`/`targets`.
+
+**Tab-like signal from title changes, without the extension.** Real
+per-tab tracking (URL, distinct target identity, per SPEC.md §4.1) needs
+the browser extension talking through bridge 1/`native_host.rs` — not
+available on a machine where that path is blocked. As a partial
+substitute, the sensor also hooks `EVENT_OBJECT_NAMECHANGE` (filtered to
+`OBJID_WINDOW`/`CHILDID_SELF`, i.e. "this window's own title text
+changed") for whichever browser process (`BROWSER_EXE_NAMES` in
+`app_sensor.rs`: Chrome, Edge, Brave, Vivaldi) currently holds foreground
+focus, since Chrome's window title always reflects the active tab. A
+title change is treated exactly like a foreground-window change —
+`handle_title_change` flushes the old title's dwell time and starts a
+fresh period under the new one — but it's still the same `app` target
+(`app_bundle_id` alone is the identity key, per `bridge.py`'s
+`_resolve_target`), so this doesn't create per-tab targets or feed the
+co-occurrence graph any differently than one long Chrome session would.
+It only turns "Chrome was focused for 3 hours" into a sequence of
+shorter, individually-titled dwell slices — useful for a human reading
+`events` (see `engine/scripts/check_events.py`), not a stand-in for real
+tab-level scoring. **Known caveat, not yet mitigated**: a page that
+rewrites its own title on a timer (a live unread count, a countdown)
+fires this exactly as often as a real tab switch; `MIN_FOCUS_DURATION_MS`
+drops any resulting slice under the noise floor same as a real alt-tab
+blip, but a title that flaps faster than that threshold indefinitely
+would silently lose that dwell time entirely rather than just rounding
+it away. Not yet observed against real data either way.
