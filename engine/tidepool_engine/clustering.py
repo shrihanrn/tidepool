@@ -22,9 +22,12 @@ already does. A content match doesn't decay the way a behavioral edge
 does -- two pages being about the same topic isn't a fact that weakens
 with elapsed time -- so it's computed fresh on every call
 (`_content_similarity_weight`) rather than stored in `edges` or run
-through `graph.reinforce_edge`. Deliberately scoped to title/domain only
-for now (already available on every target); real page-content analysis
-is a larger, separate piece of future scope -- see CLAUDE.md.
+through `graph.reinforce_edge`. Scoped to title/domain only for now
+(already available on every target) as a deliberate interim stand-in --
+real embeddings-based content analysis is `SPEC.md` §5.1 Tier 2 v1
+scope ("co-occurrence graph + on-device embeddings"), not a deferred
+nice-to-have; it's sequenced after other build-order items by explicit
+choice, not because the spec treats it as lower priority. See CLAUDE.md.
 
 **Naming**: SPEC.md's Tier 3 envisioned an on-device LLM call (Chrome's
 Prompt API) for this. That API is JavaScript-only, reachable from the

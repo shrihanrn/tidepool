@@ -339,18 +339,41 @@ when the corresponding code actually gets written. Two are now done:
   started scoring as a same-domain content match once this landed) —
   fixed by giving them genuinely unrelated domains/titles, not by
   weakening the new behavior; see `engine/tests/test_clustering.py`.
-  **Page-content analysis (not just title/domain) is explicit,
-  larger future scope**, deliberately out of this decision's immediate
-  build: it requires a new extension capability to extract and send page
-  text over bridge 1/2 (nothing like this exists today), a real
-  similarity/embedding mechanism (either an external API call, which
-  breaks the "entirely local" positioning used elsewhere in this engine
-  including the deliberate no-LLM cluster-naming choice, or a local
-  embedding model bundled into the Python package, which today has zero
-  runtime dependencies by design), and materially more sensitive stored
-  data than a title ever carries. Owned by the founder/engine track, not
-  handed to a sensor cofounder — it's OS-agnostic engine+extension work,
-  not something that needs Mac or Windows specifically.
+  **Correction: real embeddings-based content analysis is `SPEC.md`
+  v1 scope, not something deferred to later.** `SPEC.md` §5.1's own Tier
+  table lists Tier 2 as "Co-occurrence graph **+ on-device embeddings**"
+  (`~50ms/tab warm (measured)`, `cached per URL, pay once`) — that
+  `(measured)` reads like it came from real prior testing, worth asking
+  about directly rather than assuming. §3 says "build v1 to the full
+  spec below — do not trim," and §12 ("Explicitly deferred — v1.1/v2/
+  later, do not build now") never mentions embeddings or content
+  analysis at all. So this genuinely is committed v1 work sitting
+  undone, not an optional nice-to-have — an earlier pass through this
+  conversation mischaracterized it as "future scope" and that was
+  wrong; corrected here.
+
+  The title/domain matching above is a deliberate, lightweight
+  **interim substitute**, same spirit as the local heuristic standing
+  in for Tier 3's LLM naming call — but unlike that one, this
+  substitution isn't forced by a hard technical wall. The naming
+  workaround exists because the JS-only Prompt API is genuinely
+  unreachable from this Python process; there's no equivalent wall
+  here; an on-device embedding model can run directly in Python. So
+  deferring the real version is a sequencing choice, not a permanent
+  technical necessity, and shouldn't be treated with the same
+  "revisit only if it turns out to matter" framing as the naming
+  substitute. Building it for real needs: a new extension capability to
+  extract and send page text over bridge 1/2 (nothing like this exists
+  today), a real embedding mechanism (either an external API call,
+  which breaks the "entirely local" positioning used elsewhere in this
+  engine, or a local model bundled into the Python package, which today
+  has zero runtime dependencies by design — this would be its first
+  real one), and materially more sensitive stored data than a title
+  ever carries. **Deliberately tabled for now, by explicit choice, to
+  move on to other build-order items** — not shipped, not abandoned.
+  Owned by the founder/engine track, not handed to a sensor cofounder —
+  it's OS-agnostic engine+extension work, not something that needs Mac
+  or Windows specifically.
 - **Corrections become durable rules — done, on the engine side.**
   `rules.record_correction` handles three actions: `moved_tab` (sets
   `group_id`/`manually_grouped` on the target directly, and — since a
@@ -784,12 +807,15 @@ started** — that's the rest of step 3 in the build order above.
    working end-to-end.
 4. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
-5. **Page-content analysis** — explicit larger future scope (see the
-   content-similarity entry above): a new extension capability to
-   extract page text, a real similarity/embedding mechanism, and a
-   packaging decision (external API vs. a bundled local model, this
-   package's first real runtime dependency). Not started, not blocking
-   anything above.
+5. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+   v1 scope ("co-occurrence graph + on-device embeddings"), not an
+   optional deferred item (see the correction in the content-similarity
+   entry above). Title/domain matching is a deliberate interim stand-in,
+   not the final answer. Sequenced here, after the items above, by
+   explicit choice, not because it's lower-priority per the spec — needs
+   a new extension capability to extract page text, a real embedding
+   mechanism, and a packaging decision (external API vs. a bundled local
+   model, this package's first real runtime dependency). Not started.
 
 Two things adjacent to this track but NOT in it, worth knowing about so
 they aren't mistaken for done: nothing in the extension yet executes an
