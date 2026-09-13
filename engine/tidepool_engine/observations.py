@@ -71,19 +71,38 @@ REOPEN_BOOKMARK_KIND = "reopen_bookmark_offer"
 # usage to check against.
 REOPEN_COUNT_THRESHOLD = 5
 DECLINE_THRESHOLD_STEP = 2
-# A week of history minimum -- "over a meaningful span," not just a
-# handful of reopens on the same afternoon.
-MIN_SPAN_MS = 7 * db.DAY_MS
+# "Over a meaningful span, not just a handful of reopens on the same
+# afternoon" -- a same-session flurry (5 quick reopens in one sitting)
+# has a span of minutes, so this doesn't need to be long to exclude
+# that case; it mostly just adds latency. Retuned 7 -> 3 days: SPEC.md
+# calls this observation type out specifically as the one that should
+# "prove itself within days of install," as opposed to "weeks" for
+# every other type -- 7 days undercut that framing more than it needed
+# to. Checked against a realistic bursty "hunting" pattern (quick,
+# then a few days, then quick again) rather than assumed: it still
+# clears IRREGULAR_GAP_MIN_CV comfortably even compressed into 3 days,
+# so this isn't trading away the signal that actually matters.
+MIN_SPAN_MS = 3 * db.DAY_MS
 # Same scale as maintenance.py's HOME_WEIGHT_THRESHOLD -- "low"
 # co-occurrence means this target isn't meaningfully tied to any
 # existing cluster.
 LOW_COOCCURRENCE_WEIGHT_MAX = 1.0
 # Coefficient of variation (stddev / mean) of inter-visit gaps. A daily
 # habit's gaps cluster tightly around ~24h (low CV); irregular
-# "hunting" behavior has gaps all over the place (high CV).
+# "hunting" behavior has gaps all over the place (high CV). Checked
+# this isn't secretly unreachable at realistic gap counts the same way
+# maintenance.py's dead-weight thresholds once were -- a genuinely
+# bursty 4-gap pattern clears 0.5 with room to spare, not just barely.
 IRREGULAR_GAP_MIN_CV = 0.5
 # Need at least this many gaps (one more visit) to compute a CV that
-# means anything at all.
+# means anything at all. Not just a formality: `visits` (db.visit_count)
+# includes rolled-up history older than rollup.RETENTION_DAYS (30 days),
+# but this function only ever reads raw `events` rows, which the
+# rollup job deletes past that same window. A target with plenty of
+# old, rolled-up visits and only 1-2 recent raw ones could clear
+# REOPEN_COUNT_THRESHOLD on total count while having too few *raw*
+# gaps to say anything about irregularity -- this guard is what catches
+# that case, not a redundant restatement of the count threshold above.
 MIN_GAPS_FOR_IRREGULARITY = 2
 
 

@@ -97,13 +97,29 @@ def test_regular_daily_habit_does_not_trigger(conn):
 
 def test_short_span_does_not_trigger(conn):
     """High reopen count and irregular-looking gaps, but all crammed
-    into less than a week -- not "over a meaningful span."""
+    into less than MIN_SPAN_MS -- not "over a meaningful span," more
+    likely a single continuous task than genuine return-later behavior."""
     a = _target(conn, "hash-a")
     tight_gaps = [g / 20 for g in _IRREGULAR_GAPS_DAYS]  # same shape, ~1 day total span
     last_ts = _insert_focus_events(conn, a, tight_gaps)
 
     candidates = find_reopen_bookmark_candidates(conn, "test-profile", now_ms=last_ts)
     assert candidates == []
+
+
+def test_bursty_pattern_triggers_within_three_days_not_a_week(conn):
+    """Regression guard for the MIN_SPAN_MS retuning (7 -> 3 days): a
+    genuinely bursty "hunting" pattern -- quick, then a few days, then
+    quick again -- should trigger once it spans just over 3 days, not
+    require a full week, per SPEC.md's "prove itself within days of
+    install" framing for this specific observation type."""
+    a = _target(conn, "hash-a")
+    bursty_gaps_days = [0.2, 1.5, 0.2, 1.5]  # span ~3.4 days, genuinely irregular
+    last_ts = _insert_focus_events(conn, a, bursty_gaps_days)
+
+    candidates = find_reopen_bookmark_candidates(conn, "test-profile", now_ms=last_ts)
+    assert len(candidates) == 1
+    assert candidates[0]["target_id"] == a
 
 
 def test_high_cooccurrence_does_not_trigger(conn):

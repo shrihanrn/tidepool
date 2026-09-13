@@ -837,6 +837,30 @@ already pending for the same target. `request_observations`/
 migration doc's original literal list — message shapes are explicitly
 marked OPEN there).
 
+**Retuned immediately after: `MIN_SPAN_MS` 7 → 3 days.** Checked
+whether any of the four thresholds were secretly unreachable the same
+way `maintenance.py`'s dead-weight thresholds once were — they weren't;
+a realistic bursty "hunting" pattern (quick, then a few days, then
+quick again) clears `IRREGULAR_GAP_MIN_CV` comfortably even right at
+the old 7-day span floor, so there was no hidden bug this time. But 7
+days undercut SPEC.md's own framing of this specific observation type
+as the one that should "prove itself within days of install" (as
+opposed to "weeks" for every other type) — a same-session flurry (5
+quick reopens in one sitting) has a span of minutes regardless, so a
+long span floor was mostly buying latency, not real protection against
+false positives. Verified the shorter floor still isn't trivially easy
+to satisfy: the same bursty pattern still clears the CV bar comfortably
+compressed into 3 days, not just barely. Verified in
+`test_bursty_pattern_triggers_within_three_days_not_a_week`.
+`MIN_GAPS_FOR_IRREGULARITY` was checked too and is *not* redundant with
+`REOPEN_COUNT_THRESHOLD` the way it might look — `visits`
+(`db.visit_count`) includes rolled-up history older than
+`rollup.RETENTION_DAYS` (30 days), but gap computation only ever reads
+raw `events`, which the rollup job deletes past that same window; this
+guard is what catches a target whose total count is inflated by old,
+rolled-up visits but has too few *recent* raw ones to say anything
+about irregularity.
+
 **Correction: `targets.bookmarked` already existed in the schema** —
 earlier in this project it was described as never implemented, which
 was wrong; the column has been there from the start, just completely
