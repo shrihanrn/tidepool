@@ -552,6 +552,54 @@ score threshold that both gate the same outcome can silently make one
 of them decorative — check which one actually binds before assuming a
 single number change will move the needle.
 
+**Bigger fix found right after, from a concrete user example (a
+recurring grocery-order tab, used in a short burst every few weeks,
+never correlating with anything else): dead-weight detection only ever
+looked at grouped targets.** `maintain_groups`'s query was `WHERE
+group_id IS NOT NULL` — a genuinely standalone tab that never gets
+clustered (because it never co-occurs strongly with anything, which is
+the normal case for a task-oriented tab like this) was **entirely
+invisible to the rundown**, no matter how stale it got. This is a more
+fundamental gap than any threshold value: even a perfectly-tuned
+`DEAD_WEIGHT_MIN_DAYS` couldn't help a target the code never looked at.
+Fixed by adding a pass over `WHERE group_id IS NULL` targets, evaluated
+first (from a snapshot taken before the same call's own grouped-loop
+mutations, so a target refiled mid-run doesn't get evaluated twice) and
+run through the same staleness check as grouped ones — being stale is a
+property of the tab, not of whether it currently sits in a group. The
+shared check is now `_dead_weight_entry`, factored out of what used to
+be duplicated inline logic; `find_dead_groups`-style pinned exclusion
+carries over unchanged (pinned/ungrouped is still fully exempt).
+
+**Second piece from the same conversation, addressing "two users with
+identical behavior may genuinely want opposite treatment" — not
+something any single global heuristic can resolve.** The honest, buildable
+version of "the model should read each person's mind individually" isn't
+guessing right on the first try (impossible without a signal to guess
+from) — it's remembering what a *specific* user says once and applying
+it going forward, same "corrections become durable rules" philosophy
+`rules.py` already uses for tab grouping, just extended to closure
+recommendations. New mechanism: `rules.py`'s `set_closure_preference`
+correction persists a `domain_closure` rule (`kind="domain_closure"`,
+reusing the existing generic `rules` table, no schema change) with
+action `"suggest"` or `"protect"` for a domain; `closure_preference_for_domain`
+reads it back. `maintenance.py` consults it (via the same
+`_dead_weight_entry` helper, plus the weak-everywhere quick-lookup-vs-
+refiled decision) *before* falling back to the shared default
+thresholds: `"protect"` exempts the domain from dead-weight/quick-lookup
+entirely (same shape as pinned, but per-domain-per-user rather than
+per-tab-universal); `"suggest"` forces eligibility regardless of visit
+count/score, but still respects the base `DEAD_WEIGHT_MIN_DAYS` floor so
+nothing gets flagged mid-use. Same honest gap as every other correction
+type here: **nothing in the extension sends this yet** — there's no
+rundown UI to express the preference from. This is real, tested
+engine-side infrastructure waiting for that trigger, not a finished
+feature; deliberately left out of `clustering.py` for now (a `"suggest"`
+domain isn't excluded from being clustered) since the user's own example
+was already naturally excluded from clustering by lacking co-occurrence
+signal — extend `clustering.py` the same way if that turns out to matter
+for a domain that *does* co-occur with something.
+
 **`QUICK_LOOKUP_SCORE_THRESHOLD` was caught and fixed during testing, not
 after**: an initial value of 0.5 was structurally unreachable, since the
 extension's own `MIN_FOCUS_DURATION_MS` floor (750ms) means no real event

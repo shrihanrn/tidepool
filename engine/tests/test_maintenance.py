@@ -20,9 +20,11 @@ from tidepool_engine.maintenance import (
     HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS,
     HEAVILY_USED_VISIT_THRESHOLD,
     HOME_WEIGHT_THRESHOLD,
+    QUICK_LOOKUP_MAX_VISITS,
     RELOCATION_WEIGHT_THRESHOLD,
     maintain_groups,
 )
+from tidepool_engine.rules import record_correction
 
 
 @pytest.fixture
@@ -247,3 +249,114 @@ def test_weak_everywhere_with_real_usage_is_refiled_not_quick_lookup(conn):
 
     stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
     assert stored_group_id is None
+
+
+# --- standalone (never-grouped) targets ------------------------------------
+
+
+def test_standalone_ungrouped_stale_target_is_flagged_dead_weight(conn):
+    """The concrete gap this closes: a genuinely standalone tab (e.g. a
+    recurring grocery-order tab used in a short burst every few weeks)
+    never co-occurs with anything else, so clustering never groups it --
+    and dead-weight used to only ever look at grouped targets, making a
+    tab like this invisible to the rundown no matter how stale it got."""
+    a = _target(conn, "hash-a")
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=60_000)
+    insert_event(conn, "test-profile", a, "focus", ts=2000, duration_ms=60_000)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (2000, a))
+
+    now = 2000 + int(20 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert len(result["dead_weight"]) == 1
+    assert result["dead_weight"][0]["target_id"] == a
+    assert result["dead_weight"][0]["group_id"] is None
+
+
+def test_pinned_standalone_target_is_never_flagged_dead_weight(conn):
+    a = upsert_target(
+        conn, "test-profile", TargetInput(kind="tab", title="Pinned", url_hash="hash-pinned", pinned=True)
+    )
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=60_000)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, a))
+
+    now = 1000 + int(60 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert result["dead_weight"] == []
+
+
+# --- closure preference (domain_closure rules) -----------------------------
+
+
+def test_closure_preference_protect_exempts_standalone_target(conn):
+    a = _target(conn, "hash-a", domain="instacart.com")
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=60_000)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, a))
+    record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "protect"}
+    )
+
+    now = 1000 + int(60 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert result["dead_weight"] == []
+
+
+def test_closure_preference_suggest_forces_dead_weight_past_the_base_floor(conn):
+    """"suggest" bypasses the score/visit-count heuristic (these visits
+    are substantial enough that the default heuristic wouldn't flag this
+    for a long time) but still respects the base quiet-period floor --
+    it must not fire the moment the tab is still in active use."""
+    a = _target(conn, "hash-a", domain="instacart.com")
+    for i in range(5):
+        insert_event(conn, "test-profile", a, "focus", ts=1000 + i, duration_ms=300_000)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, a))
+    record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "suggest"}
+    )
+
+    before_floor = 1000 + int((DEAD_WEIGHT_MIN_DAYS - 1) * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=before_floor)
+    assert result["dead_weight"] == [], "must still respect the base quiet-period floor, not flag mid-use"
+
+    after_floor = 1000 + int(DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
+    result = maintain_groups(conn, "test-profile", now_ms=after_floor)
+    assert len(result["dead_weight"]) == 1
+    assert result["dead_weight"][0]["target_id"] == a
+
+
+def test_closure_preference_suggest_forces_quick_lookup_despite_multiple_visits(conn):
+    group_id = create_group(conn, "test-profile", GroupInput(name="Misc"))
+    a = _target(conn, "hash-a", domain="instacart.com")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    # Multiple visits would normally disqualify this from quick_lookup
+    # (QUICK_LOOKUP_MAX_VISITS=1) and land it in "refiled" instead.
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=60_000)
+    insert_event(conn, "test-profile", a, "focus", ts=2000, duration_ms=60_000)
+    assert 2 > QUICK_LOOKUP_MAX_VISITS
+    record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "suggest"}
+    )
+
+    result = maintain_groups(conn, "test-profile", now_ms=2000)
+
+    assert len(result["quick_lookup"]) == 1
+    assert result["quick_lookup"][0]["target_id"] == a
+    assert result["refiled"] == []
+
+
+def test_closure_preference_protect_forces_refiled_instead_of_quick_lookup(conn):
+    group_id = create_group(conn, "test-profile", GroupInput(name="Misc"))
+    a = _target(conn, "hash-a", domain="instacart.com")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=800)  # normally quick_lookup material
+    record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "protect"}
+    )
+
+    result = maintain_groups(conn, "test-profile", now_ms=1000)
+
+    assert result["quick_lookup"] == []
+    assert len(result["refiled"]) == 1
+    assert result["refiled"][0]["target_id"] == a

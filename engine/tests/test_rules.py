@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from tidepool_engine.db import GroupInput, TargetInput, create_group, insert_event, migrate, upsert_target
-from tidepool_engine.rules import apply_domain_rule_if_gap, record_correction
+from tidepool_engine.rules import apply_domain_rule_if_gap, closure_preference_for_domain, record_correction
 
 
 @pytest.fixture
@@ -144,6 +144,47 @@ def test_reordered_group_needs_two_drags_for_a_frequent_reorganizer(conn):
 def test_unknown_correction_action_errors(conn):
     response = record_correction(conn, "test-profile", {"action": "some_future_action"})
     assert response["type"] == "error"
+
+
+# --- closure preference ----------------------------------------------------
+
+
+def test_set_closure_preference_persists_and_is_readable(conn):
+    response = record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "suggest"}
+    )
+    assert response == {"type": "ack"}
+    assert closure_preference_for_domain(conn, "test-profile", "instacart.com") == "suggest"
+
+
+def test_set_closure_preference_most_recent_wins(conn):
+    record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "suggest"}
+    )
+    record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "protect"}
+    )
+    assert closure_preference_for_domain(conn, "test-profile", "instacart.com") == "protect"
+
+
+def test_set_closure_preference_rejects_invalid_preference(conn):
+    response = record_correction(
+        conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com", "preference": "delete"}
+    )
+    assert response["type"] == "error"
+
+
+def test_set_closure_preference_missing_fields_errors(conn):
+    response = record_correction(conn, "test-profile", {"action": "set_closure_preference", "domain": "instacart.com"})
+    assert response["type"] == "error"
+
+
+def test_closure_preference_returns_none_when_unset(conn):
+    assert closure_preference_for_domain(conn, "test-profile", "unknown.com") is None
+
+
+def test_closure_preference_returns_none_for_no_domain(conn):
+    assert closure_preference_for_domain(conn, "test-profile", None) is None
 
 
 # --- domain rule gap-filler ----------------------------------------------

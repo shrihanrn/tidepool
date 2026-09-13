@@ -48,9 +48,9 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from typing import Any
+from typing import Any, Optional
 
-from . import db, graph, scoring
+from . import db, graph, rules, scoring
 
 # All starting guesses, consistent with every other constant in the
 # engine -- pick something simple, document it, tune once there's real
@@ -156,6 +156,49 @@ def _visit_count(conn: sqlite3.Connection, profile_id: str, target_id: str) -> i
     return raw + rolled_up
 
 
+def _dead_weight_entry(
+    conn: sqlite3.Connection, profile_id: str, target_id: str, domain: Optional[str], now_ms: int
+) -> Optional[dict[str, Any]]:
+    """Shared staleness check for both a well-homed grouped target and a
+    standalone ungrouped one -- being stale is a property of the tab
+    itself, not of whether it happens to currently sit in a group (see
+    maintain_groups's module-level extension of this to ungrouped
+    targets). Returns a dead_weight entry (without `group_id`, which the
+    two callers fill in differently) or None.
+
+    Consults rules.closure_preference_for_domain first: `"protect"`
+    exempts the domain entirely (same shape as pinned, but per-domain
+    and per-user); `"suggest"` bypasses the score/visit-count heuristic
+    -- a user who's told the app "always flag tabs like this" shouldn't
+    have that overridden just because the tab has more than one
+    historical visit -- but still respects the base quiet-period floor
+    so nothing gets flagged mid-use.
+    """
+    preference = rules.closure_preference_for_domain(conn, profile_id, domain)
+    if preference == "protect":
+        return None
+
+    last_seen = conn.execute(
+        "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)
+    ).fetchone()[0]
+    days_since = (now_ms - last_seen) / db.DAY_MS
+    visits = _visit_count(conn, profile_id, target_id)
+
+    if preference == "suggest":
+        qualifies = days_since >= DEAD_WEIGHT_MIN_DAYS
+    else:
+        score = scoring.target_score(conn, profile_id, target_id, now_ms)
+        qualifies = score < DEAD_WEIGHT_SCORE_THRESHOLD and days_since >= _dead_weight_min_days(visits)
+
+    if not qualifies:
+        return None
+    return {
+        "target_id": target_id,
+        "visits": visits,
+        "explanation": scoring.explain_last_focus(conn, profile_id, target_id, now_ms),
+    }
+
+
 def find_dead_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> list[dict[str, Any]]:
     """SPEC.md §5.5 point 1: "groups you've stopped using entirely" --
     read-only, like dead-weight/quick-lookup; always a closure
@@ -213,12 +256,35 @@ def maintain_groups(
         "relocations": [], "refiled": [], "dead_weight": [], "quick_lookup": [],
     }
 
+    # Standalone (never-grouped, or already-ungrouped) targets, evaluated
+    # first and from a snapshot taken before this call's own grouped-loop
+    # mutations below -- a target this same call refiles mid-run doesn't
+    # get double-evaluated here. Dead-weight was originally scoped to
+    # grouped targets only, which meant a genuinely standalone,
+    # task-oriented tab (used in a short burst every few weeks, say --
+    # never co-occurring with anything else, so clustering never groups
+    # it) was invisible to the rundown no matter how stale it got. Being
+    # stale is a property of the tab, not of whether it currently sits in
+    # a group -- see _dead_weight_entry, shared with the well-homed case
+    # below.
+    ungrouped_targets = conn.execute(
+        "SELECT id, domain, pinned FROM targets WHERE profile_id = ? AND group_id IS NULL",
+        (profile_id,),
+    ).fetchall()
+    for target_id, domain, pinned in ungrouped_targets:
+        if pinned:
+            continue
+        entry = _dead_weight_entry(conn, profile_id, target_id, domain, now_ms)
+        if entry:
+            entry["group_id"] = None
+            result["dead_weight"].append(entry)
+
     grouped_targets = conn.execute(
-        "SELECT id, group_id, manually_grouped, pinned FROM targets WHERE profile_id = ? AND group_id IS NOT NULL",
+        "SELECT id, group_id, manually_grouped, pinned, domain FROM targets WHERE profile_id = ? AND group_id IS NOT NULL",
         (profile_id,),
     ).fetchall()
 
-    for target_id, current_group_id, manually_grouped, pinned in grouped_targets:
+    for target_id, current_group_id, manually_grouped, pinned, domain in grouped_targets:
         if pinned:
             # SPEC.md §5.1: pinned has no decay-visibility carve-out like
             # manually_grouped's -- skip eviction/relocation/refiling
@@ -257,7 +323,9 @@ def maintain_groups(
                 # -- it doesn't belong where it is either -- but whether
                 # it goes to the clustering pool or straight to the
                 # rundown depends on whether it looks like a genuine
-                # one-off lookup.
+                # one-off lookup, unless the user has set an explicit
+                # per-domain closure preference (rules.py) that overrides
+                # the default visit-count heuristic either way.
                 score = scoring.target_score(conn, profile_id, target_id, now_ms)
                 visits = _visit_count(conn, profile_id, target_id)
                 if not dry_run:
@@ -266,7 +334,12 @@ def maintain_groups(
                         (profile_id, target_id),
                     )
                     conn.commit()
-                if score < QUICK_LOOKUP_SCORE_THRESHOLD and visits <= QUICK_LOOKUP_MAX_VISITS:
+                preference = rules.closure_preference_for_domain(conn, profile_id, domain)
+                if preference == "protect":
+                    result["refiled"].append({"target_id": target_id, "from_group": current_group_id})
+                elif preference == "suggest" or (
+                    score < QUICK_LOOKUP_SCORE_THRESHOLD and visits <= QUICK_LOOKUP_MAX_VISITS
+                ):
                     result["quick_lookup"].append({"target_id": target_id, "from_group": current_group_id})
                 else:
                     result["refiled"].append({"target_id": target_id, "from_group": current_group_id})
@@ -276,20 +349,9 @@ def maintain_groups(
         # eviction/relocation entirely) -- still eligible for dead-weight
         # flagging; Tier 0 protects placement, not decay visibility.
         # (Pinned targets never reach here -- excluded above entirely.)
-        score = scoring.target_score(conn, profile_id, target_id, now_ms)
-        visits = _visit_count(conn, profile_id, target_id)
-        last_seen = conn.execute(
-            "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)
-        ).fetchone()[0]
-        days_since = (now_ms - last_seen) / db.DAY_MS
-        if score < DEAD_WEIGHT_SCORE_THRESHOLD and days_since >= _dead_weight_min_days(visits):
-            result["dead_weight"].append(
-                {
-                    "target_id": target_id,
-                    "group_id": current_group_id,
-                    "visits": visits,
-                    "explanation": scoring.explain_last_focus(conn, profile_id, target_id, now_ms),
-                }
-            )
+        entry = _dead_weight_entry(conn, profile_id, target_id, domain, now_ms)
+        if entry:
+            entry["group_id"] = current_group_id
+            result["dead_weight"].append(entry)
 
     return result

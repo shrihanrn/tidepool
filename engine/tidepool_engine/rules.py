@@ -14,6 +14,26 @@ Two distinct things live here, and they work differently on purpose:
   ordering), a domain rule only ever applies to a target with no real
   co-occurrence signal yet. The moment real behavioral signal exists for
   that target, this is never consulted again -- behavior always wins.
+
+**Closure preference (`domain_closure`) is the same "corrections become
+rules" idea, extended to `maintenance.py`'s dead-weight/quick-lookup
+recommendations rather than grouping.** Two different users can have the
+identical behavioral signature -- a tab used in a short burst every few
+weeks (a recurring grocery order, say) -- and genuinely want opposite
+treatment: one wants it left alone/organized, the other wants it flagged
+for closure between uses the moment it goes quiet. No global heuristic
+can resolve that correctly for both people; there's no way to guess it
+right on the first try. What's actually achievable is remembering what
+a *specific* user says once a recommendation was wrong (or once they've
+told the app their preference for a domain) and applying it from then
+on -- `set_closure_preference` persists that as a `domain_closure` rule
+(`"suggest"` forces quick-lookup/dead-weight eligibility regardless of
+visit count; `"protect"` exempts the domain from both entirely, the
+same shape as pinned but per-domain and per-user rather than per-tab
+and universal), and `maintenance.py` consults it before falling back to
+the shared default thresholds. Like every other correction type here,
+nothing in the extension sends this yet -- there's no rundown UI to
+express the preference from.
 """
 
 from __future__ import annotations
@@ -49,6 +69,9 @@ def _freeze_threshold(profile_reorder_total: int) -> int:
     return INFREQUENT_FREEZE_DRAGS
 
 
+CLOSURE_PREFERENCES = {"suggest", "protect"}
+
+
 def record_correction(conn: sqlite3.Connection, profile_id: str, message: dict[str, Any]) -> dict[str, Any]:
     action = message.get("action")
 
@@ -58,6 +81,8 @@ def record_correction(conn: sqlite3.Connection, profile_id: str, message: dict[s
         return _record_recolored_group(conn, profile_id, message)
     if action == "reordered_group":
         return _record_reordered_group(conn, profile_id, message)
+    if action == "set_closure_preference":
+        return _record_set_closure_preference(conn, profile_id, message)
 
     return {"type": "error", "message": f"unknown correction action: {action}"}
 
@@ -122,6 +147,32 @@ def _record_reordered_group(conn: sqlite3.Connection, profile_id: str, message: 
         conn, profile_id, group_id, position, manually_positioned=True if should_freeze else None
     )
     return {"type": "ack", "frozen": should_freeze}
+
+
+def _record_set_closure_preference(conn: sqlite3.Connection, profile_id: str, message: dict[str, Any]) -> dict[str, Any]:
+    domain = message.get("domain")
+    preference = message.get("preference")
+    if not domain or preference not in CLOSURE_PREFERENCES:
+        return {
+            "type": "error",
+            "message": f"set_closure_preference correction needs domain and preference in {sorted(CLOSURE_PREFERENCES)}",
+        }
+    db.upsert_rule(conn, profile_id, kind="domain_closure", pattern=domain, action=preference, source="correction")
+    return {"type": "ack"}
+
+
+def closure_preference_for_domain(conn: sqlite3.Connection, profile_id: str, domain: Optional[str]) -> Optional[str]:
+    """Returns `"suggest"`, `"protect"`, or `None` (no preference set,
+    caller falls back to the shared default thresholds in
+    `maintenance.py`). Unlike `apply_domain_rule_if_gap`, this is never
+    disqualified by existing co-occurrence signal -- a closure preference
+    is about whether to *recommend closing*, not about placement, so
+    behavioral signal elsewhere doesn't make it stale the way it does for
+    the grouping gap-filler.
+    """
+    if domain is None:
+        return None
+    return db.find_rule(conn, profile_id, kind="domain_closure", pattern=domain)
 
 
 def apply_domain_rule_if_gap(
