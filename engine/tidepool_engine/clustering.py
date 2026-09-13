@@ -99,8 +99,17 @@ def cluster_ungrouped_targets(
     pure read so the clustering decision itself is testable independent
     of whether/how it gets applied.
     """
+    # pinned = 0 excludes pinned tabs from ever being auto-assigned to a
+    # cluster -- SPEC.md §5.1's Tier 0 table lists pinned first and says
+    # "never overridden by anything, ever," and the concrete motivating
+    # incident it cites is a competitor moving a *pinned* tab into a
+    # group automatically. Grouping a pinned tab for the first time is
+    # the same failure, not just moving one already placed -- so pinned
+    # targets stay out of the clustering pool entirely, not just
+    # protected once grouped.
     ungrouped_rows = conn.execute(
-        "SELECT id, title, domain FROM targets WHERE profile_id = ? AND group_id IS NULL", (profile_id,)
+        "SELECT id, title, domain FROM targets WHERE profile_id = ? AND group_id IS NULL AND pinned = 0",
+        (profile_id,),
     ).fetchall()
     ungrouped_ids = {row[0] for row in ungrouped_rows}
     if len(ungrouped_ids) < min_cluster_size:

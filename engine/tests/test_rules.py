@@ -196,6 +196,24 @@ def test_domain_rule_returns_none_when_no_rule_exists(conn):
     assert apply_domain_rule_if_gap(conn, "test-profile", target_id, "unknown-domain.com", now_ms=10_000_000) is None
 
 
+def test_domain_rule_does_not_apply_to_a_pinned_target(conn):
+    """SPEC.md §5.1: pinned is never overridden by anything, including a
+    gap-filler suggestion the user never asked for."""
+    group_id = create_group(conn, "test-profile", GroupInput(name="Work"))
+    taught_target = upsert_target(
+        conn, "test-profile", TargetInput(kind="tab", title="A", url_hash="hash-a", domain="github.com")
+    )
+    record_correction(conn, "test-profile", {"action": "moved_tab", "target_id": taught_target, "to_group": group_id})
+
+    pinned_target = upsert_target(
+        conn,
+        "test-profile",
+        TargetInput(kind="tab", title="B", url_hash="hash-b", domain="github.com", pinned=True),
+    )
+    suggestion = apply_domain_rule_if_gap(conn, "test-profile", pinned_target, "github.com", now_ms=10_000_000)
+    assert suggestion is None
+
+
 def test_domain_rule_returns_none_for_no_domain(conn):
     target_id = upsert_target(
         conn, "test-profile", TargetInput(kind="app", title="App", app_bundle_id="com.example.app")

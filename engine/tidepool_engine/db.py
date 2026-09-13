@@ -472,6 +472,13 @@ def touch_group_last_focused(conn: sqlite3.Connection, profile_id: str, group_id
     conn.commit()
 
 
+def is_pinned(conn: sqlite3.Connection, profile_id: str, target_id: str) -> bool:
+    row = conn.execute(
+        "SELECT pinned FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def increment_group_reorder_count(conn: sqlite3.Connection, profile_id: str, group_id: str) -> int:
     """Returns the group's reorder_count *after* incrementing -- rules.py
     compares this against a per-user threshold to decide whether this

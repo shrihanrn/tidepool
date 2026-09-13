@@ -461,9 +461,26 @@ past what the migration checklist itself called for:
   is exactly why `MIN_CLUSTER_EDGE_WEIGHT`/`SWITCH_WINDOW_MS` stay
   explicitly tunable rather than treated as finished.
 
+**Bug found and fixed while wiring `request_rundown`: pinned tabs were
+never actually protected.** `cluster_ungrouped_targets`'s query now
+excludes `pinned = 1` outright — before this fix, a pinned-but-ungrouped
+tab could be swept into a brand new engine-created cluster, which is
+*exactly* the failure `SPEC.md` §5.1's Tier 0 table exists to prevent
+(its own cited motivating incident: "Tab Manager AI moved a pinned tab
+into a group during testing"). `rules.apply_domain_rule_if_gap` got the
+same exclusion (`db.is_pinned`) for the same reason, even though nothing
+calls it live yet. Unlike `manually_grouped`, pinned gets **no**
+decay-visibility carve-out in `SPEC.md`'s literal text — "never
+overridden by anything, ever," no exception — so this is a stronger
+rule than the one already in place for Tier-0-by-correction groups, not
+the same one extended.
+
 **Group maintenance (`maintenance.py`) is also done** — re-examines every
 currently-grouped, non-Tier-0 target on each run:
 
+- Pinned targets are skipped entirely, first thing in the loop — no
+  eviction/relocation/refiling *and* no dead-weight flagging (see above;
+  this is stricter than the Tier-0/`manually_grouped` handling below).
 - Weak at home + strong elsewhere (both against explicit thresholds,
   `HOME_WEIGHT_THRESHOLD`/`RELOCATION_WEIGHT_THRESHOLD`) → relocates.
 - Weak everywhere → always ungrouped (it doesn't belong where it is
@@ -476,7 +493,12 @@ currently-grouped, non-Tier-0 target on each run:
   dead weight (`DEAD_WEIGHT_MIN_DAYS`/`DEAD_WEIGHT_SCORE_THRESHOLD`) —
   applies even to `manually_grouped` targets, since Tier 0 protects
   placement, not decay visibility (see the Tier-0-vs-decay-visibility
-  distinction discussed in this session).
+  distinction discussed in this session) — but never to pinned targets,
+  per above. `maintenance.find_dead_groups` (added for `request_rundown`)
+  extends this: a group containing *any* pinned target is excluded from
+  the dead-groups check entirely, not just the pinned target within it —
+  recommending the group itself for cleanup is still a form of
+  overriding the pinned tab's presence there.
 
 **`QUICK_LOOKUP_SCORE_THRESHOLD` was caught and fixed during testing, not
 after**: an initial value of 0.5 was structurally unreachable, since the

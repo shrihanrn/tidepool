@@ -12,6 +12,16 @@ Tier-0-vs-decay-visibility distinction, from this session's product
 conversation about wanting decluttering even inside manually-organized
 groups).
 
+**Pinned tabs get the stronger treatment, not the same carve-out.**
+Unlike `manually_grouped`, SPEC.md's Tier 0 table lists `pinned` with no
+decay-visibility exception at all -- "never overridden by anything,
+ever" -- and its motivating incident (a competitor moving a pinned tab
+into a group during testing) is exactly the kind of thing dead-weight
+flagging would otherwise invite: recommending closure of a tab the user
+pinned specifically because they need it despite infrequent use. So a
+pinned target skips eviction/relocation *and* dead-weight flagging
+here, and `find_dead_groups` below skips any group containing one.
+
 A "weak everywhere" tab (SPEC.md's own phrase for the refile-from-scratch
 case) gets a further split not in the spec's literal text: if it also
 looks like a one-off quick lookup (low score, effectively single-visit),
@@ -99,13 +109,28 @@ def find_dead_groups(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> 
     any caller) acts on automatically. Applies even to Tier 0 groups --
     same "Tier 0 protects placement, not decay visibility" rule as
     per-target dead-weight.
+
+    A group containing any pinned target is excluded entirely, not just
+    the pinned target within it: recommending a group for cleanup is
+    itself a form of "overriding" a pinned tab's presence there, and
+    pinned gets no decay-visibility carve-out (see the module docstring).
     """
+    pinned_group_ids = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT group_id FROM targets WHERE profile_id = ? AND group_id IS NOT NULL AND pinned = 1",
+            (profile_id,),
+        ).fetchall()
+    }
+
     rows = conn.execute(
         "SELECT id, last_focused_at, created_at FROM groups WHERE profile_id = ?", (profile_id,)
     ).fetchall()
 
     dead = []
     for group_id, last_focused_at, created_at in rows:
+        if group_id in pinned_group_ids:
+            continue
         reference_ts = last_focused_at if last_focused_at is not None else created_at
         days_since = (now_ms - reference_ts) / db.DAY_MS
         if days_since >= GROUP_DEAD_MIN_DAYS:
@@ -135,11 +160,17 @@ def maintain_groups(
     }
 
     grouped_targets = conn.execute(
-        "SELECT id, group_id, manually_grouped FROM targets WHERE profile_id = ? AND group_id IS NOT NULL",
+        "SELECT id, group_id, manually_grouped, pinned FROM targets WHERE profile_id = ? AND group_id IS NOT NULL",
         (profile_id,),
     ).fetchall()
 
-    for target_id, current_group_id, manually_grouped in grouped_targets:
+    for target_id, current_group_id, manually_grouped, pinned in grouped_targets:
+        if pinned:
+            # SPEC.md §5.1: pinned has no decay-visibility carve-out like
+            # manually_grouped's -- skip eviction/relocation/refiling
+            # (same as Tier 0 below) *and* dead-weight flagging.
+            continue
+
         weights = _group_weights(conn, profile_id, target_id, now_ms)
         home_weight = weights.get(current_group_id, 0.0)
 
@@ -187,10 +218,10 @@ def maintain_groups(
                     result["refiled"].append({"target_id": target_id, "from_group": current_group_id})
                 continue
 
-        # Well-homed (or Tier 0, which skips eviction/relocation
-        # entirely) -- still eligible for dead-weight flagging. Applies
-        # even to manually_grouped tabs; Tier 0 protects placement, not
-        # decay visibility.
+        # Well-homed (or Tier 0/manually_grouped, which skips
+        # eviction/relocation entirely) -- still eligible for dead-weight
+        # flagging; Tier 0 protects placement, not decay visibility.
+        # (Pinned targets never reach here -- excluded above entirely.)
         score = scoring.target_score(conn, profile_id, target_id, now_ms)
         last_seen = conn.execute(
             "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)

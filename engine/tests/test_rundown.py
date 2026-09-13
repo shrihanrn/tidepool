@@ -124,6 +124,23 @@ def test_never_focused_group_falls_back_to_created_at(conn):
     assert result[0]["group_id"] == group_id
 
 
+def test_group_containing_a_pinned_target_is_never_flagged_dead(conn):
+    """Recommending a group for cleanup is itself a form of overriding a
+    pinned tab's presence there -- excluded entirely, not just the
+    pinned target within it."""
+    group_id = create_group(conn, "test-profile", GroupInput(name="Reference"))
+    touch_group_last_focused(conn, "test-profile", group_id, ts=1000)
+    pinned = upsert_target(
+        conn, "test-profile", TargetInput(kind="tab", title="Pinned", url_hash="hash-pinned", pinned=True)
+    )
+    set_target_group(conn, "test-profile", pinned, group_id, manually_grouped=False)
+
+    now = 1000 + int(GROUP_DEAD_MIN_DAYS * DAY_MS) + 10_000
+    result = find_dead_groups(conn, "test-profile", now)
+
+    assert result == []
+
+
 def test_tier0_group_is_still_flagged_dead(conn):
     """Tier 0 protects placement, not decay visibility -- same rule as
     per-target dead-weight."""

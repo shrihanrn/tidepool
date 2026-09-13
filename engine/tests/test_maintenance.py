@@ -128,6 +128,34 @@ def test_tier0_tab_is_never_evicted_even_with_strong_signal_elsewhere(conn):
     assert stored_group_id == home_group, "Tier 0 placement must never be overridden, regardless of graph signal"
 
 
+def test_pinned_tab_is_never_evicted_and_never_flagged_dead_weight(conn):
+    """SPEC.md §5.1: pinned gets no decay-visibility carve-out at all,
+    unlike manually_grouped -- it's fully exempt from both placement
+    changes and dead-weight flagging."""
+    home_group = create_group(conn, "test-profile", GroupInput(name="Home"))
+    other_group = create_group(conn, "test-profile", GroupInput(name="Other"))
+
+    pinned = upsert_target(
+        conn, "test-profile", TargetInput(kind="tab", title="Pinned", url_hash="hash-pinned", pinned=True)
+    )
+    strong_neighbor = _target(conn, "hash-other")
+    set_target_group(conn, "test-profile", pinned, home_group, manually_grouped=False)
+    set_target_group(conn, "test-profile", strong_neighbor, other_group, manually_grouped=False)
+    reinforce_edge(
+        conn, "test-profile", pinned, strong_neighbor, ts=1000, weight_delta=RELOCATION_WEIGHT_THRESHOLD + 5.0
+    )
+    # Also stale enough to otherwise qualify for dead-weight.
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, pinned))
+
+    now = int(DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert all(r["target_id"] != pinned for r in result["relocations"])
+    assert all(d["target_id"] != pinned for d in result["dead_weight"])
+    stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (pinned,)).fetchone()[0]
+    assert stored_group_id == home_group
+
+
 def test_weak_everywhere_quick_lookup_ungroups_and_flags_for_rundown(conn):
     group_id = create_group(conn, "test-profile", GroupInput(name="Misc"))
     a = _target(conn, "hash-a")

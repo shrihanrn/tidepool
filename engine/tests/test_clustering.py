@@ -90,6 +90,22 @@ def test_isolated_ungrouped_target_does_not_form_a_cluster(conn):
     assert proposals == []
 
 
+def test_pinned_target_is_never_swept_into_a_cluster(conn):
+    """SPEC.md §5.1: pinned is Tier 0 with no carve-out -- the concrete
+    motivating incident is a competitor auto-assigning a pinned tab to a
+    group, which is exactly what clustering would otherwise do here."""
+    pinned = upsert_target(
+        conn,
+        "test-profile",
+        TargetInput(kind="tab", title="Pinned A", url_hash="hash-pinned", domain="github.com", pinned=True),
+    )
+    b = _make_ungrouped(conn, "hash-b", title="GitHub B", domain="github.com")
+    reinforce_edge(conn, "test-profile", pinned, b, ts=1000, weight_delta=MIN_CLUSTER_EDGE_WEIGHT)
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert proposals == [], "a pinned target has no eligible ungrouped partner once excluded, so no cluster forms"
+
+
 def test_transitive_chain_forms_one_cluster_via_connected_components(conn):
     a = _make_ungrouped(conn, "hash-a")
     b = _make_ungrouped(conn, "hash-b")

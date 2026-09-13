@@ -133,8 +133,15 @@ def apply_domain_rule_if_gap(
     disqualifies the gap-filler; this is a starting rule, not a tuned
     threshold, consistent with how SWITCH_WINDOW_MS and
     DEFAULT_HALF_LIFE_DAYS were also picked simple-first.
+
+    A pinned target is excluded outright, same reasoning as
+    clustering.py's pinned exclusion: SPEC.md §5.1 says pinned is never
+    overridden by anything, and its motivating incident is specifically
+    an engine auto-assigning a pinned tab to a group.
     """
     if domain is None:
+        return None
+    if db.is_pinned(conn, profile_id, target_id):
         return None
     if graph.edges_for_target(conn, profile_id, target_id, now_ms):
         return None
