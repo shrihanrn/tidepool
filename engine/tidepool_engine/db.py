@@ -161,7 +161,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     started_at INTEGER NOT NULL,
     ended_at INTEGER,
     label TEXT,
-    window_id TEXT
+    window_id TEXT,
+    -- Not in SPEC.md §4.1 verbatim -- needed to detect "gap in activity"
+    -- (§10) without an expensive join over events/session_members on
+    -- every incoming focus event. Only ever moves forward (see
+    -- sessions.record_session_activity's guard, same pattern as
+    -- groups.last_focused_at).
+    last_activity_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS session_members (
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -266,6 +272,7 @@ def migrate(conn: sqlite3.Connection, profile_id: str) -> None:
     conn.executescript(SCHEMA_SQL)
     _add_column_if_missing(conn, "profiles", "reorder_correction_total INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "groups", "reorder_count INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "sessions", "last_activity_at INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "INSERT OR IGNORE INTO profiles (id, created_at) VALUES (?, ?)",
         (profile_id, now_ms()),

@@ -788,25 +788,55 @@ memory/CPU/battery numbers that only an app-side sensor can produce,
 and nothing in the bridge-2 protocol carries that data yet — SPEC.md
 itself says faking a number here is worse than omitting it.
 
-Session detection and observation generation are still **not
-started** — that's the rest of step 3 in the build order above.
+**Session detection and persistence (§10) are also done now** —
+`sessions.py`'s `record_session_activity`, wired into `bridge.py`'s
+`handle_event` on every real `focus` event, is the priority piece per
+SPEC.md's own explicit urgency: "log at session-level granularity from
+the first commit... this data cannot be backfilled." A session
+continues if the gap since its `last_activity_at` (a new column,
+backfilled the same way `groups.reorder_count` was) is within
+`SESSION_GAP_MS` (30 minutes, a starting guess); otherwise the old
+session closes — named from its actual members via
+`clustering.suggest_cluster_name`, reusing the exact same Tier-3-LLM
+substitute already used for group naming, per SPEC.md's own "same call
+used for group naming" instruction — and a fresh one starts. Closing is
+lazy (only happens when the *next* event arrives after the gap, not by
+a background timer), same "no user ever presses save, and nothing
+proactively scans for staleness" spirit as everywhere else in this
+engine; the stored `ended_at` is still accurate once written, just
+possibly written late. `request_sessions`/`request_session_restore` are
+wired too — `list_sessions` reads stored sessions directly (no
+placement logic to speak of), and `build_session_restore_plan` returns
+`{tabs, apps, files: [], window_bounds: []}`. **`files`/`window_bounds`
+are always empty, not a bug** — §10.1/§10.2 need accessibility-API work
+in the app-side sensors (which document is open in an app, its window
+placement) that doesn't exist in either `app_sensor.rs` or a macOS
+equivalent yet; reporting empty lists honestly rather than a plan that
+silently can't do what it implies, same "report what's real" principle
+as `rundown.py`'s `resource_cost`.
+
+Observation generation is still **not started** — that's the rest of
+step 3 in the build order above.
 
 ### Next steps (engine track), in order
 
-1. **Session detection and restore (§10)** — not started, a genuinely
-   separate build. `sessions`/`session_members` exist in the schema but
-   nothing populates or reads them.
-2. **Observations (§8)** — not started. The reopen→bookmark offer,
+1. **Observations (§8)** — not started. The reopen→bookmark offer,
    resource-cost reporting (needed for `rundown.py`'s `resource_cost` to
    stop being `[]`), context-split detection. Some of this will
    eventually want data from the app-side sensors (once built), but
    nothing here is blocked on them yet.
-3. **Deep clean mode** — recorded decision (see above), zero
+2. **Deep clean mode** — recorded decision (see above), zero
    implementation, deliberately deferred until basic organize
    (`request_organize`/`request_rundown`, both now wired) is fully
    working end-to-end.
-4. **Decide the empty-group question above** before the extension is
+3. **Decide the empty-group question above** before the extension is
    given code to execute `organize_plan` responses.
+4. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+   for v1 per SPEC.md, both blocked on accessibility-API work in the
+   app-side sensors (not the engine track itself) that doesn't exist
+   yet on either platform. Once that lands, `sessions.py`'s restore
+   plan needs to actually populate `files`/`window_bounds` instead of
+   always returning them empty.
 5. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity

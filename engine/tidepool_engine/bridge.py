@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, organize, rules, rundown, scoring
+from . import db, graph, hashing, organize, rules, rundown, scoring, sessions
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -131,6 +131,11 @@ def handle_event(conn: sqlite3.Connection, profile_id: str, message: dict[str, A
         if group_row and group_row[0]:
             db.touch_group_last_focused(conn, profile_id, group_row[0], ts)
 
+        # SPEC.md §10: "log at session-level granularity from the first
+        # commit... this data cannot be backfilled." Every real focus
+        # event folds into the current session or starts a new one.
+        sessions.record_session_activity(conn, profile_id, resolved_target_id, ts, duration_ms)
+
     return {"type": "ack", "target_id": resolved_target_id}
 
 
@@ -197,16 +202,13 @@ def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[
 
 
 # Message types that exist in the protocol (migration doc §3) but whose
-# underlying engine logic (§10 sessions, §8 observations) hasn't been
-# built yet -- this migration ports what already existed (schema,
-# rollup, event capture), it doesn't invent the engine logic that was
-# never there in either language. Each responds honestly rather than
-# silently no-opping. request_organize/request_rundown used to be here
-# too; both are wired now (organize.build_organize_plan,
-# rundown.build_rundown).
+# underlying engine logic (§8 observations) hasn't been built yet --
+# this migration ports what already existed (schema, rollup, event
+# capture), it doesn't invent the engine logic that was never there in
+# either language. Each responds honestly rather than silently
+# no-opping. request_organize/request_rundown/request_sessions/
+# request_session_restore used to be here too; all four are wired now.
 _NOT_YET_IMPLEMENTED = {
-    "request_sessions": "sessions not implemented yet",
-    "request_session_restore": "session restore not implemented yet",
     "set_notification_setting": "notification settings not implemented yet",
     "set_preference": "preferences not implemented yet",
 }
@@ -229,6 +231,15 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
 
     if msg_type == "request_rundown":
         return rundown.build_rundown(conn, profile_id, db.now_ms())
+
+    if msg_type == "request_sessions":
+        return {"type": "session_list", "sessions": sessions.list_sessions(conn, profile_id)}
+
+    if msg_type == "request_session_restore":
+        session_id = message.get("session_id")
+        if not session_id:
+            return {"type": "error", "message": "request_session_restore needs session_id"}
+        return sessions.build_session_restore_plan(conn, profile_id, session_id)
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}

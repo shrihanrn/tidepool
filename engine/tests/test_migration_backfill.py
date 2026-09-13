@@ -1,18 +1,19 @@
 """Tests db._add_column_if_missing, the backfill helper `migrate()` uses
-to add reorder_correction_total/reorder_count to already-existing local
-dev databases (see db.py's docstring on _add_column_if_missing for why
-this is the first time this project has needed one).
+to add columns to already-existing local dev databases (see db.py's
+docstring on _add_column_if_missing for why this is the first time this
+project has needed one).
 """
 
 import sqlite3
 
 from tidepool_engine.db import migrate, now_ms
 
-# A frozen snapshot of what profiles/groups looked like before
-# reorder_correction_total/reorder_count existed -- deliberately
-# hand-written rather than derived from the current SCHEMA_SQL by string
-# surgery, so this test stays a faithful "pre-existing database" fixture
-# even as SCHEMA_SQL's surrounding comments/formatting change later.
+# A frozen snapshot of what profiles/groups/sessions looked like before
+# reorder_correction_total/reorder_count/last_activity_at existed --
+# deliberately hand-written rather than derived from the current
+# SCHEMA_SQL by string surgery, so this test stays a faithful
+# "pre-existing database" fixture even as SCHEMA_SQL's surrounding
+# comments/formatting change later.
 _OLD_SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles (
     id TEXT PRIMARY KEY,
@@ -30,6 +31,15 @@ CREATE TABLE IF NOT EXISTS groups (
     source TEXT NOT NULL DEFAULT 'engine',
     created_at INTEGER NOT NULL,
     last_focused_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    label TEXT,
+    window_id TEXT
 );
 """
 
@@ -49,8 +59,10 @@ def test_migrate_backfills_missing_columns_on_a_pre_existing_database():
 
     profile_columns = {row[1] for row in conn.execute("PRAGMA table_info(profiles)").fetchall()}
     group_columns = {row[1] for row in conn.execute("PRAGMA table_info(groups)").fetchall()}
+    session_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
     assert "reorder_correction_total" in profile_columns
     assert "reorder_count" in group_columns
+    assert "last_activity_at" in session_columns
 
     # Existing row survives the backfill with the column defaulted, not
     # dropped or reset.
