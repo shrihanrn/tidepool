@@ -189,8 +189,20 @@ def cluster_ungrouped_targets(
     # the same failure, not just moving one already placed -- so pinned
     # targets stay out of the clustering pool entirely, not just
     # protected once grouped.
+    # kind = 'tab' matters here, not just as a scoping convenience:
+    # `groups` models a Chrome tab group specifically, and Chrome has no
+    # concept of putting a native app or a tracked file "in" a tab
+    # group. SPEC.md's co-occurrence graph is deliberately unified
+    # across tabs/apps/files for scoring (§5.2), but that doesn't mean
+    # every downstream consumer of the graph should be -- an app that
+    # happens to co-occur strongly with a set of tabs (e.g. Slack always
+    # open alongside a work cluster) would otherwise get proposed into a
+    # group the extension has no Chrome API to actually create. Found
+    # during a full review pass; apps have their own dedicated closure
+    # mechanism (maintenance.find_quit_candidates) that this doesn't
+    # touch.
     ungrouped_rows = conn.execute(
-        "SELECT id, title, domain FROM targets WHERE profile_id = ? AND group_id IS NULL AND pinned = 0",
+        "SELECT id, title, domain FROM targets WHERE profile_id = ? AND kind = 'tab' AND group_id IS NULL AND pinned = 0",
         (profile_id,),
     ).fetchall()
     ungrouped_ids = {row[0] for row in ungrouped_rows}

@@ -96,9 +96,13 @@ def target_score(
 def explain_last_focus(conn: sqlite3.Connection, profile_id: str, target_id: str, now_ms: int) -> str:
     """SPEC.md §5.3: "Every recommendation must be explainable in one
     sentence from these numbers." This is the simplest true statement
-    derivable from data already on hand -- the fuller "no co-occurrence
-    with your active cluster" style explanation needs the rundown/
-    observation logic (§8), not built yet.
+    derivable from data already on hand -- `rundown.py`/`observations.py`
+    (§8) are both built now and this is exactly what `maintenance.py`'s
+    dead-weight entries use as their explanation, but the fuller "no
+    co-occurrence with your active cluster" style detail was never added
+    to this specific function. That enrichment (reading
+    `graph.edges_for_target` to name the missing cluster) is still a
+    real, separate gap, independent of whether the calling modules exist.
     """
     row = conn.execute(
         "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?",

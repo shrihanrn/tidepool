@@ -302,8 +302,16 @@ def maintain_groups(
     # stale is a property of the tab, not of whether it currently sits in
     # a group -- see _dead_weight_entry, shared with the well-homed case
     # below.
+    #
+    # kind = 'tab' here too (found alongside clustering.py's same gap,
+    # during a full review pass): an idle app has its own dedicated
+    # closure mechanism (find_quit_candidates, allowlist + idle-time),
+    # not this score/visit-count heuristic built for tabs -- without the
+    # filter, an ungrouped app could get flagged as "dead weight" (a
+    # recommendation with no corresponding UI action for an app) in
+    # addition to, or instead of, a proper quit-candidate flag.
     ungrouped_targets = conn.execute(
-        "SELECT id, domain, pinned FROM targets WHERE profile_id = ? AND group_id IS NULL",
+        "SELECT id, domain, pinned FROM targets WHERE profile_id = ? AND kind = 'tab' AND group_id IS NULL",
         (profile_id,),
     ).fetchall()
     for target_id, domain, pinned in ungrouped_targets:

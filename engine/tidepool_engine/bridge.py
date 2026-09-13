@@ -297,7 +297,19 @@ async def _handle_client(
                 # rule in §2.1 is actually protecting against (two
                 # *processes* writing at once), not concurrent *requests*
                 # within this one process.
-                response = handle_message(conn, profile_id, message)
+                try:
+                    response = handle_message(conn, profile_id, message)
+                except Exception as e:  # noqa: BLE001 -- one bad message must
+                    # not silently kill this client's whole connection.
+                    # Found during a full review pass: an unguarded
+                    # exception in any handler previously propagated out
+                    # of this loop uncaught, disconnecting the client
+                    # with no error response sent at all -- every other
+                    # error path in this bridge responds with a real
+                    # {"type": "error"} message instead of just dropping
+                    # the connection, and this closes that one gap.
+                    print(f"tidepool-engine: handler error for {message.get('type')}: {e}", file=sys.stderr)
+                    response = {"type": "error", "message": f"internal error: {e}"}
 
             writer.write((json.dumps(response) + "\n").encode("utf-8"))
             await writer.drain()

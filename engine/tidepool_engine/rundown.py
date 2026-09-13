@@ -11,10 +11,13 @@ dead/weak), but with the mutating side effects skipped.
 
 **`evictions` here means "would be recommended if you organized right
 now," not "already happened."** There's no persisted log of past
-organize runs (that's `observations`, SPEC.md §8, not started) for this
-to read instead -- inventing one wasn't in scope for wiring the rundown
-message itself, so this reports live, re-derived recommendations rather
-than history. Revisit once §8 exists.
+*organize runs specifically* to read instead -- `observations.py`
+(SPEC.md §8) is built now (§8.2, §8.3), but it's a queue of detected
+patterns (reopen-bookmark offers, context splits), not a log of what
+`organize_plan` executions actually did. Inventing that log wasn't in
+scope for wiring the rundown message itself, so this reports live,
+re-derived recommendations rather than history. Revisit if an
+organize-run log ever gets built.
 
 **`resource_cost` is always `[]`, not a placeholder to fill in later
 without noticing.** SPEC.md §8.1 requires real OS-level numbers

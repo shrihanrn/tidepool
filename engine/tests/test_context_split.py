@@ -100,6 +100,25 @@ def test_a_single_connected_graph_does_not_qualify(conn):
     assert candidate is None
 
 
+def test_app_targets_are_excluded_from_clusters(conn):
+    """SPEC.md's v1 execution ("separate browser windows") is a
+    tab/window concept an app can't participate in -- a strongly
+    co-occurring app (e.g. Slack open throughout a work cluster) must
+    never end up inside a suggested cluster."""
+    old_ts = 0
+    now = MIN_SUSTAINED_SPAN_MS + 10_000
+    work = _cluster(conn, "work", MIN_CONTEXT_SIZE, edge_ts=old_ts)
+    personal = _cluster(conn, "personal", MIN_CONTEXT_SIZE, edge_ts=old_ts)
+    app = upsert_target(conn, "test-profile", TargetInput(kind="app", title="Slack", app_bundle_id="com.slack.app"))
+    reinforce_edge(conn, "test-profile", app, work[0], ts=old_ts, weight_delta=CONTEXT_SPLIT_EDGE_WEIGHT * 3)
+
+    candidate = find_context_split_candidate(conn, "test-profile", now_ms=now)
+
+    assert candidate is not None
+    assert app not in candidate["cluster_a"]
+    assert app not in candidate["cluster_b"]
+
+
 # --- create_context_split_observation ---------------------------------------
 
 

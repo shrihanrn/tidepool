@@ -1126,6 +1126,58 @@ connection — there's no mechanism yet for the engine to *push* an
 unprompted message to a connected client, which real notification
 delivery would need.
 
+### Full review pass (2026-09-13) — five real bugs found and fixed
+
+Requested explicitly, not incremental feature work: a line-by-line pass
+over the whole engine codebase looking for anything that needed fixing
+before continuing. Scoped to the engine track (Python) specifically —
+the Rust/JS sensor and extension code is under active, live-verified
+development by Saarang/Mukil's own sessions with real hardware/browser
+access this pass didn't have. Five real issues found, all fixed and
+covered by new regression tests (185 total passing, up from 178):
+
+1. **`rollup.py` silently inflated rolled-up `visit_count` with
+   `close`/`idle` events** — the aggregation query had no `kind` filter,
+   while `db.visit_count`'s raw-events side is explicitly
+   `kind = 'focus'`-only. Since a `close` event exists for essentially
+   every real tab, any target whose history aged past the 30-day
+   retention window got its visit count silently inflated by however
+   many close/idle events it had — corrupting `REOPEN_COUNT_THRESHOLD`,
+   `HEAVILY_USED_VISIT_THRESHOLD`, and `QUICK_LOOKUP_MAX_VISITS` for
+   targets old enough to have been rolled up. Not caught by existing
+   tests, which only ever inserted focus events. Fixed by adding
+   `AND kind = 'focus'` to the SELECT (the DELETE deliberately stays
+   unfiltered — old close/idle events still need cleaning up, they just
+   were never meant to count as visits).
+2. **`clustering.py` could propose clustering an `app` into a Chrome tab
+   group** — a strongly-co-occurring app (e.g. Slack open throughout a
+   work session) had no `kind` filter keeping it out of the clustering
+   candidate pool, but Chrome has no API to put a native app "in" a tab
+   group at all. Fixed by restricting the pool to `kind = 'tab'`.
+3. **`maintenance.py`'s standalone dead-weight loop double-covered
+   apps** — the same missing `kind = 'tab'` filter meant an idle,
+   ungrouped app could get flagged via the generic tab dead-weight
+   heuristic (no corresponding UI action for an app) in addition to, or
+   instead of, `find_quit_candidates`' dedicated allowlist+idle-time
+   mechanism. Fixed the same way.
+4. **`observations.py`'s context-split detection could include apps in
+   a suggested split** — SPEC.md's v1 execution ("separate browser
+   windows") is a tab/window concept an app can't participate in.
+   Fixed by restricting the edge query to `kind = 'tab'` targets.
+5. **`bridge.py`: an unguarded exception anywhere in `handle_message`
+   silently killed the client's whole connection**, with no error
+   response sent — every other error path in this bridge responds with
+   a real `{"type": "error"}` message instead of dropping the
+   connection; this was the one gap that didn't. Fixed with a broad
+   `try/except` around the per-message dispatch in `_handle_client`'s
+   loop.
+
+Also corrected three doc comments that had gone stale as later work
+landed (`rundown.py` still said observations "not started" after §8.2/
+§8.3 shipped; `graph.py` and `scoring.py` still described
+clustering/rundown/observations as unbuilt) — no behavior change, just
+comments that no longer matched reality.
+
 ### Next steps (engine track), in order
 
 `dock_order`/quit-candidate work, the learned-about-you ledger, and

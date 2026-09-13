@@ -308,6 +308,24 @@ def test_pinned_standalone_target_is_never_flagged_dead_weight(conn):
     assert result["dead_weight"] == []
 
 
+def test_standalone_app_is_never_flagged_dead_weight(conn):
+    """Apps have their own dedicated closure mechanism
+    (find_quit_candidates, allowlist + idle-time) -- an idle app must
+    never also get flagged via the generic tab dead-weight heuristic,
+    which has no corresponding UI action for an app and would double up
+    with (or contradict) a real quit-candidate flag."""
+    app = upsert_target(
+        conn, "test-profile", TargetInput(kind="app", title="Idle App", app_bundle_id="com.example.idle")
+    )
+    insert_event(conn, "test-profile", app, "focus", ts=1000, duration_ms=60_000)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, app))
+
+    now = 1000 + int(60 * DAY_MS)
+    result = maintain_groups(conn, "test-profile", now_ms=now)
+
+    assert result["dead_weight"] == []
+
+
 # --- closure preference (domain_closure rules) -----------------------------
 
 

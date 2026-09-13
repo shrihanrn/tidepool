@@ -111,9 +111,12 @@ def edges_for_target(
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
 ) -> list[tuple[str, float]]:
     """The given target's neighbors and their current (decayed) edge
-    weights, strongest first. This is the primitive later tiering/
-    clustering/spreading-activation logic (SPEC.md §5.1, §5.3) reads from
-    -- not built yet, but this is the data it needs.
+    weights, strongest first. The primitive `clustering.py`,
+    `maintenance.py`, `rules.py`'s gap-filler, and `observations.py`'s
+    context-split detection all read from (SPEC.md §5.1, §5.3) --
+    spreading activation specifically (boosting a whole active
+    cluster's scores together) is the one piece of §5.3 still not built
+    on top of this.
     """
     rows = conn.execute(
         """

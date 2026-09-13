@@ -97,6 +97,25 @@ def test_isolated_ungrouped_target_does_not_form_a_cluster(conn):
     assert proposals == []
 
 
+def test_app_target_is_never_swept_into_a_cluster(conn):
+    """Chrome has no concept of putting a native app in a tab group --
+    even a strong co-occurrence edge to real tabs must not propose
+    clustering an app into a group the extension has no way to create."""
+    app = upsert_target(
+        conn, "test-profile", TargetInput(kind="app", title="Slack", app_bundle_id="com.slack.app")
+    )
+    a = _make_ungrouped(conn, "hash-a", title="GitHub A", domain="github.com")
+    b = _make_ungrouped(conn, "hash-b", title="GitHub B", domain="github.com")
+    reinforce_edge(conn, "test-profile", app, a, ts=1000, weight_delta=MIN_CLUSTER_EDGE_WEIGHT * 3)
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=MIN_CLUSTER_EDGE_WEIGHT)
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+
+    assert len(proposals) == 1
+    assert app not in proposals[0]["target_ids"]
+    assert set(proposals[0]["target_ids"]) == {a, b}
+
+
 def test_pinned_target_is_never_swept_into_a_cluster(conn):
     """SPEC.md §5.1: pinned is Tier 0 with no carve-out -- the concrete
     motivating incident is a competitor auto-assigning a pinned tab to a

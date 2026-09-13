@@ -244,7 +244,20 @@ def find_context_split_candidate(conn: sqlite3.Connection, profile_id: str, now_
     """Pure read. Returns a single candidate split (SPEC.md's own
     framing is one suggestion, not a list) or None. See the module
     docstring for the connected-components/sustained-span reasoning.
+
+    Restricted to `kind = 'tab'` targets, found during a full review
+    pass alongside the same gap in clustering.py: SPEC.md's v1 execution
+    for this is "separate browser windows," a tab/window concept an app
+    can't participate in -- an app can't be "moved into a browser
+    window" any more than it can be added to a tab group. Without the
+    filter, a strongly-co-occurring app (e.g. Slack open throughout a
+    work cluster) could end up inside a suggested cluster the client has
+    no way to act on for that member.
     """
+    tab_ids = {
+        row[0] for row in conn.execute("SELECT id FROM targets WHERE profile_id = ? AND kind = 'tab'", (profile_id,)).fetchall()
+    }
+
     edge_rows = conn.execute(
         "SELECT a_id, b_id, weight, last_reinforced FROM edges WHERE profile_id = ?", (profile_id,)
     ).fetchall()
@@ -252,6 +265,8 @@ def find_context_split_candidate(conn: sqlite3.Connection, profile_id: str, now_
     adjacency: dict[str, set[str]] = defaultdict(set)
     qualifying_edges: list[tuple[str, str, int]] = []
     for a_id, b_id, weight, last_reinforced in edge_rows:
+        if a_id not in tab_ids or b_id not in tab_ids:
+            continue
         decayed = weight * scoring.decay_factor(now_ms - last_reinforced)
         if decayed >= CONTEXT_SPLIT_EDGE_WEIGHT:
             adjacency[a_id].add(b_id)

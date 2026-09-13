@@ -26,11 +26,23 @@ def run_rollup(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> Rollup
 
     conn.execute("BEGIN")
     try:
+        # kind = 'focus' matters here, not just as a filter of
+        # convenience: db.visit_count() sums this table's visit_count
+        # against a raw-events COUNT that's explicitly kind='focus'-only,
+        # and every visit-count-based heuristic (REOPEN_COUNT_THRESHOLD,
+        # HEAVILY_USED_VISIT_THRESHOLD, QUICK_LOOKUP_MAX_VISITS) assumes
+        # that count means real focus visits. Without this filter, every
+        # close/idle event -- which exists for essentially every tab --
+        # silently inflated the rolled-up visit_count by 1 once a
+        # target's history aged past the 30-day window, corrupting those
+        # thresholds only for targets old enough to have been rolled up.
+        # Found during a full review pass, not caught by existing tests
+        # (which only ever inserted focus events).
         rows = conn.execute(
             """
             SELECT target_id, ts / ? AS day, SUM(COALESCE(duration_ms, 0)) AS focus_ms, COUNT(*) AS visit_count
             FROM events
-            WHERE profile_id = ? AND ts < ?
+            WHERE profile_id = ? AND ts < ? AND kind = 'focus'
             GROUP BY target_id, day
             """,
             (DAY_MS, profile_id, cutoff),
@@ -50,6 +62,11 @@ def run_rollup(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> Rollup
             )
             stats.day_buckets_touched += 1
 
+        # Deliberately not kind-filtered, unlike the SELECT above: old
+        # close/idle events have no aggregate destination of their own
+        # (there's no "close count" rollup) and carry no value once
+        # they're past retention, so all kinds get deleted here even
+        # though only 'focus' ones were rolled up first.
         cursor = conn.execute(
             "DELETE FROM events WHERE profile_id = ? AND ts < ?",
             (profile_id, cutoff),
