@@ -34,6 +34,19 @@ and universal), and `maintenance.py` consults it before falling back to
 the shared default thresholds. Like every other correction type here,
 nothing in the extension sends this yet -- there's no rundown UI to
 express the preference from.
+
+**UI-exposure decision: only `"protect"` should ever become a
+user-facing action.** It fits this file's existing pattern -- a
+one-tap reaction to something already on screen, no configuration --
+the same way `moved_tab`/`recolored_group`/`reordered_group` all
+piggyback on an action the user was already taking rather than asking
+for upfront setup. `"suggest"` has no equivalent natural trigger, and
+exposing it would mean a dedicated preferences toggle -- real
+configuration work that cuts against "the user should do as little as
+possible." `"suggest"` stays real and callable (useful to set
+programmatically later), just not something a person ever sees a
+button for; if a case for it turns out to matter broadly, retune the
+shared default thresholds instead (see CLAUDE.md).
 """
 
 from __future__ import annotations

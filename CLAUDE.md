@@ -813,6 +813,30 @@ was already naturally excluded from clustering by lacking co-occurrence
 signal — extend `clustering.py` the same way if that turns out to matter
 for a domain that *does* co-occur with something.
 
+**UI-exposure decision (settled, relevant when the rundown UI gets
+built): only `"protect"` should ever be a user-facing action; `"suggest"`
+stays engine-internal, not a UI toggle.** Every other Tier 1 mechanism
+in this engine (`moved_tab`, `recolored_group`, `reordered_group`) never
+asks the user to configure anything upfront — the user does something
+already natural (drag a tab, recolor a group) and the system interprets
+it as a teaching signal, no settings screen involved. `"protect"` fits
+that pattern: it's a one-tap reaction to a rundown card already on
+screen ("don't suggest this again"), zero setup. `"suggest"` doesn't
+have an equivalent natural moment — there's no existing action to
+piggyback on, so exposing it would mean a dedicated preferences toggle,
+which is real configuration work and cuts against the product's core
+premise (the user should do as little as possible; the machine should
+get it right passively). If a case like "this domain should be flagged
+more eagerly" turns out to matter for real users, the more consistent
+fix is retuning the *shared* default thresholds (as already done twice
+for `DEAD_WEIGHT_SCORE_THRESHOLD`/`MIN_SPAN_MS`) so it's better for
+everyone passively, not handing out a knob per user. Net effect for the
+eventual UI: one small, low-friction affordance (a dismiss action on an
+existing rundown card) is all `set_closure_preference` needs, not a
+whole preferences surface — `"suggest"` stays real, tested, and
+callable (useful for us to set programmatically later), just not
+something a person ever sees a button for.
+
 **Retuned `DEAD_WEIGHT_SCORE_THRESHOLD` a second time, same lever as
 the first retuning, tighter target: 1.5 → 2.25.** Walking through the
 exact standalone-tab scenario above (a recurring errand tab, e.g. two
