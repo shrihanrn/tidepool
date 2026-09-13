@@ -500,6 +500,29 @@ currently-grouped, non-Tier-0 target on each run:
   recommending the group itself for cleanup is still a form of
   overriding the pinned tab's presence there.
 
+**The dead-weight staleness bar itself scales with a target's visit
+history — not just pinning.** Raised directly from a user concern: a
+tab genuinely needed but opened infrequently (checked every couple
+months, always for a reason) shouldn't get flagged the same way a true
+one-off does, just because both happen to be quiet right now — and the
+answer shouldn't be "the two-button trust model catches it anyway,"
+it should be the engine itself telling the two apart. `target_score`'s
+exponential decay can't do this on its own: with a 7-day half-life,
+*any* target's cumulative score is negligible within a couple months
+regardless of how many times it was ever visited — decay only
+remembers recency, not depth of history. So `_dead_weight_min_days`
+widens the required quiet period once a target crosses
+`HEAVILY_USED_VISIT_THRESHOLD` (10, a starting guess) total visits, to
+`HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS` (45, vs. the normal 14) — a target
+with a long track record earns a longer grace period before a quiet
+stretch counts as abandonment. Same "adaptive to this target's own
+history, not one fixed number for everyone" pattern as `rules.py`'s
+per-user reorder-freeze threshold. Deliberately scoped to per-target
+dead-weight only (the concrete "specific tab(s) inside a group" case
+raised) — `find_dead_groups`' whole-group check doesn't have this
+adaptive grace period yet; extend it the same way if group-level false
+positives turn out to matter too.
+
 **`QUICK_LOOKUP_SCORE_THRESHOLD` was caught and fixed during testing, not
 after**: an initial value of 0.5 was structurally unreachable, since the
 extension's own `MIN_FOCUS_DURATION_MS` floor (750ms) means no real event

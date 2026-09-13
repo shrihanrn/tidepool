@@ -17,6 +17,8 @@ from tidepool_engine.db import (
 from tidepool_engine.graph import reinforce_edge
 from tidepool_engine.maintenance import (
     DEAD_WEIGHT_MIN_DAYS,
+    HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS,
+    HEAVILY_USED_VISIT_THRESHOLD,
     HOME_WEIGHT_THRESHOLD,
     RELOCATION_WEIGHT_THRESHOLD,
     maintain_groups,
@@ -78,6 +80,40 @@ def test_well_homed_but_stale_tab_is_flagged_dead_weight(conn):
     # Still in its group -- dead-weight is a recommendation, not a move.
     stored_group_id = conn.execute("SELECT group_id FROM targets WHERE id = ?", (a,)).fetchone()[0]
     assert stored_group_id == group_id
+
+
+def test_heavily_used_tab_gets_a_longer_grace_period_before_dead_weight(conn):
+    """A tab with a long track record of real visits shouldn't be flagged
+    dead-weight the moment it goes quiet for the normal 14 days -- it's
+    earned more benefit of the doubt than a tab visited once or twice."""
+    group_id = create_group(conn, "test-profile", GroupInput(name="Work"))
+    a = _target(conn, "hash-a")
+    b = _target(conn, "hash-b")
+    set_target_group(conn, "test-profile", a, group_id, manually_grouped=False)
+    set_target_group(conn, "test-profile", b, group_id, manually_grouped=False)
+    # A very large edge weight so home_weight survives well past 45 days
+    # of decay and stays above HOME_WEIGHT_THRESHOLD -- otherwise the
+    # eviction/refile branch would fire before dead-weight is ever
+    # checked (the same pitfall documented on the sibling stale-tab test).
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=500.0)
+    # Negligible per-event reinforcement so score is already near zero
+    # regardless of days elapsed -- isolates the days-threshold itself as
+    # the reason dead-weight doesn't fire yet, not a side effect of more
+    # visits also raising the score.
+    for i in range(HEAVILY_USED_VISIT_THRESHOLD):
+        insert_event(conn, "test-profile", a, "focus", ts=1000 + i, duration_ms=1)
+    conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (1000, a))
+
+    at_normal_threshold = int(DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
+    result = maintain_groups(conn, "test-profile", now_ms=at_normal_threshold)
+    assert result["dead_weight"] == [], "a heavily-used tab shouldn't be flagged yet at the normal threshold"
+    assert result["relocations"] == [], "home edge must still be strong enough to not trigger eviction instead"
+
+    at_heavy_threshold = int(HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS * DAY_MS) + 10_000
+    result = maintain_groups(conn, "test-profile", now_ms=at_heavy_threshold)
+    assert len(result["dead_weight"]) == 1
+    assert result["dead_weight"][0]["target_id"] == a
+    assert result["dead_weight"][0]["visits"] == HEAVILY_USED_VISIT_THRESHOLD
 
 
 def test_weak_at_home_strong_elsewhere_relocates(conn):

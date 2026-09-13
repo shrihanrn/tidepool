@@ -12,6 +12,19 @@ Tier-0-vs-decay-visibility distinction, from this session's product
 conversation about wanting decluttering even inside manually-organized
 groups).
 
+**Dead-weight staleness scales with how much history a target has
+proven, not just how quiet it's been lately.** A rarely-opened but
+genuinely important tab (checked every couple months, always for a
+reason) shouldn't get flagged the same way a truly one-off tab does
+just because both happen to be quiet right now -- `target_score`'s
+exponential decay can't distinguish these on its own at realistic time
+horizons (a 7-day half-life makes cumulative score negligible for
+*any* target within a couple months, regardless of how many times it
+was visited historically). `_dead_weight_min_days` widens the required
+quiet period once a target has crossed `HEAVILY_USED_VISIT_THRESHOLD`
+total visits, so a target with a long track record earns a longer
+grace period before a quiet stretch counts as abandonment.
+
 **Pinned tabs get the stronger treatment, not the same carve-out.**
 Unlike `manually_grouped`, SPEC.md's Tier 0 table lists `pinned` with no
 decay-visibility exception at all -- "never overridden by anything,
@@ -46,6 +59,20 @@ HOME_WEIGHT_THRESHOLD = 1.0
 RELOCATION_WEIGHT_THRESHOLD = 2.0
 DEAD_WEIGHT_MIN_DAYS = 14.0
 DEAD_WEIGHT_SCORE_THRESHOLD = 0.5
+# `score` alone can't tell "visited once, ages ago" apart from "visited
+# 50 times over two years, just quiet the last few weeks": with a 7-day
+# half-life, ANY target's cumulative decayed score is negligible well
+# before DEAD_WEIGHT_MIN_DAYS is even reached, regardless of how many
+# times it was visited historically -- exponential decay only remembers
+# recency, not depth of history. A target that's proven itself
+# repeatedly over time deserves more benefit of the doubt during a quiet
+# stretch than one that was only ever opened once or twice, so the
+# staleness bar itself scales with visit count instead. Same "adaptive
+# to this target's own history, not one fixed number for everyone"
+# pattern as rules.py's per-user reorder freeze threshold -- two
+# buckets, starting-guess constants, tune once there's real usage.
+HEAVILY_USED_VISIT_THRESHOLD = 10
+HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS = 45.0
 # SPEC.md §5.5 distinguishes two decay levels: a dead tab inside a group
 # that's still active (DEAD_WEIGHT_* above, per-target) vs. a group
 # that's stopped being used entirely. GROUP_DEAD_MIN_DAYS is the latter
@@ -63,6 +90,12 @@ GROUP_DEAD_MIN_DAYS = 14.0
 # engagement" -- still a starting guess, just not a dead one.
 QUICK_LOOKUP_SCORE_THRESHOLD = 2.0
 QUICK_LOOKUP_MAX_VISITS = 1
+
+
+def _dead_weight_min_days(visits: int) -> float:
+    if visits >= HEAVILY_USED_VISIT_THRESHOLD:
+        return HEAVILY_USED_DEAD_WEIGHT_MIN_DAYS
+    return DEAD_WEIGHT_MIN_DAYS
 
 
 def _group_weights(conn: sqlite3.Connection, profile_id: str, target_id: str, now_ms: int) -> dict[str, float]:
@@ -223,15 +256,17 @@ def maintain_groups(
         # flagging; Tier 0 protects placement, not decay visibility.
         # (Pinned targets never reach here -- excluded above entirely.)
         score = scoring.target_score(conn, profile_id, target_id, now_ms)
+        visits = _visit_count(conn, profile_id, target_id)
         last_seen = conn.execute(
             "SELECT last_seen FROM targets WHERE profile_id = ? AND id = ?", (profile_id, target_id)
         ).fetchone()[0]
         days_since = (now_ms - last_seen) / db.DAY_MS
-        if score < DEAD_WEIGHT_SCORE_THRESHOLD and days_since >= DEAD_WEIGHT_MIN_DAYS:
+        if score < DEAD_WEIGHT_SCORE_THRESHOLD and days_since >= _dead_weight_min_days(visits):
             result["dead_weight"].append(
                 {
                     "target_id": target_id,
                     "group_id": current_group_id,
+                    "visits": visits,
                     "explanation": scoring.explain_last_focus(conn, profile_id, target_id, now_ms),
                 }
             )
