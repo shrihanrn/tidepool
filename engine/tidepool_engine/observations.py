@@ -52,6 +52,30 @@ profile's own history, not one fixed number for everyone" pattern as
 `rules.py`'s per-user reorder-freeze threshold -- each decline raises
 the bar for future candidates on this profile by
 `DECLINE_THRESHOLD_STEP`.
+
+**§8.3 context-split detection is the second observation type here.**
+"Detects two dense, near-disconnected clusters in the graph... fire
+conservatively... suggest once; if declined, don't re-suggest."
+Deliberately reuses connected components (the same BFS primitive
+`clustering.py` uses) rather than a separate community-detection
+algorithm: two clusters found as *separate* connected components are
+"near-disconnected" from each other by construction -- there is, by
+definition, no edge between them above `CONTEXT_SPLIT_EDGE_WEIGHT`, or
+they'd be the same component. "Dense" is approximated as
+`MIN_CONTEXT_SIZE` members (a real cluster of daily activity, not an
+incidental pair); "sustained over roughly a week" is checked by
+requiring the *oldest* reinforcement among a component's internal
+edges to be at least `MIN_SUSTAINED_SPAN_MS` old, so a pattern from one
+busy afternoon can't qualify. "Suggest once" is read literally, not
+"once per specific pair of clusters" (cluster membership drifts over
+time, which would make a per-pair identity fragile to key on): at most
+one `context_split` observation ever exists per profile, checked before
+detection even runs, regardless of how it's resolved.
+`resolve_observation` needs no special-cased accept/decline handling
+for this kind -- v1 execution ("separate browser windows") is entirely
+extension-side (`chrome.windows` + moving tab groups), so accepting
+just means the client executes it; nothing here needs to change engine
+state either way, unlike the reopen-bookmark flow's `bookmarked` flag.
 """
 
 from __future__ import annotations
@@ -60,9 +84,10 @@ import json
 import math
 import sqlite3
 import uuid
-from typing import Any
+from collections import defaultdict, deque
+from typing import Any, Optional
 
-from . import db, graph
+from . import db, graph, scoring
 
 REOPEN_BOOKMARK_KIND = "reopen_bookmark_offer"
 
@@ -104,6 +129,22 @@ IRREGULAR_GAP_MIN_CV = 0.5
 # gaps to say anything about irregularity -- this guard is what catches
 # that case, not a redundant restatement of the count threshold above.
 MIN_GAPS_FOR_IRREGULARITY = 2
+
+CONTEXT_SPLIT_KIND = "context_split"
+# Same scale as clustering.py's MIN_CLUSTER_EDGE_WEIGHT -- "connected
+# enough to be the same context." A separate constant, not a shared
+# import, since the two thresholds answer different questions (is this
+# pair related enough to group vs. is this pair related enough to be
+# part of the same broad context) and may need to diverge once there's
+# real usage to tune either against.
+CONTEXT_SPLIT_EDGE_WEIGHT = 1.0
+# "Two dense clusters" -- a real context of daily activity, not an
+# incidental pair of co-occurring tabs. Starting guess.
+MIN_CONTEXT_SIZE = 5
+# "Sustained over roughly a week, not a one-off pattern" -- the oldest
+# reinforcement among a component's internal edges must be at least
+# this old.
+MIN_SUSTAINED_SPAN_MS = 7 * db.DAY_MS
 
 
 def _inter_visit_gaps_ms(conn: sqlite3.Connection, profile_id: str, target_id: str) -> list[int]:
@@ -197,6 +238,102 @@ def create_pending_observations(conn: sqlite3.Connection, profile_id: str, now_m
         conn.commit()
         created.append(observation_id)
     return created
+
+
+def find_context_split_candidate(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> Optional[dict[str, Any]]:
+    """Pure read. Returns a single candidate split (SPEC.md's own
+    framing is one suggestion, not a list) or None. See the module
+    docstring for the connected-components/sustained-span reasoning.
+    """
+    edge_rows = conn.execute(
+        "SELECT a_id, b_id, weight, last_reinforced FROM edges WHERE profile_id = ?", (profile_id,)
+    ).fetchall()
+
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    qualifying_edges: list[tuple[str, str, int]] = []
+    for a_id, b_id, weight, last_reinforced in edge_rows:
+        decayed = weight * scoring.decay_factor(now_ms - last_reinforced)
+        if decayed >= CONTEXT_SPLIT_EDGE_WEIGHT:
+            adjacency[a_id].add(b_id)
+            adjacency[b_id].add(a_id)
+            qualifying_edges.append((a_id, b_id, last_reinforced))
+
+    visited: set[str] = set()
+    components: list[set[str]] = []
+    for node in list(adjacency):
+        if node in visited:
+            continue
+        component: set[str] = set()
+        queue = deque([node])
+        while queue:
+            current = queue.popleft()
+            if current in visited:
+                continue
+            visited.add(current)
+            component.add(current)
+            queue.extend(adjacency[current] - visited)
+        components.append(component)
+
+    # Largest first, so the two components picked at the end (if any
+    # qualify) are the two biggest sustained ones, not just the first
+    # two found.
+    large_components = sorted((c for c in components if len(c) >= MIN_CONTEXT_SIZE), key=len, reverse=True)
+    if len(large_components) < 2:
+        return None
+
+    node_to_component: dict[str, int] = {}
+    for index, component in enumerate(large_components):
+        for node in component:
+            node_to_component[node] = index
+
+    oldest_reinforced_by_component: dict[int, int] = {}
+    for a_id, b_id, last_reinforced in qualifying_edges:
+        index_a = node_to_component.get(a_id)
+        if index_a is not None and index_a == node_to_component.get(b_id):
+            oldest_reinforced_by_component[index_a] = min(
+                oldest_reinforced_by_component.get(index_a, last_reinforced), last_reinforced
+            )
+
+    sustained_indices = [
+        i
+        for i in range(len(large_components))
+        if now_ms - oldest_reinforced_by_component.get(i, now_ms) >= MIN_SUSTAINED_SPAN_MS
+    ]
+    if len(sustained_indices) < 2:
+        return None
+
+    cluster_a, cluster_b = sustained_indices[0], sustained_indices[1]
+    return {
+        "cluster_a": sorted(large_components[cluster_a]),
+        "cluster_b": sorted(large_components[cluster_b]),
+    }
+
+
+def create_context_split_observation(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> Optional[str]:
+    """"Suggest once; if declined, don't re-suggest" (SPEC.md §8.3),
+    read literally: at most one `context_split` observation ever exists
+    for a profile, regardless of how (or whether) it's been resolved --
+    checked before detection even runs. Returns the new observation's
+    id, or None if one already exists or no qualifying split was found.
+    """
+    already_exists = conn.execute(
+        "SELECT 1 FROM observations WHERE profile_id = ? AND kind = ? LIMIT 1", (profile_id, CONTEXT_SPLIT_KIND)
+    ).fetchone()
+    if already_exists:
+        return None
+
+    candidate = find_context_split_candidate(conn, profile_id, now_ms)
+    if candidate is None:
+        return None
+
+    observation_id = str(uuid.uuid4())
+    payload = json.dumps(candidate)
+    conn.execute(
+        "INSERT INTO observations (id, profile_id, kind, payload, created_at, channel) VALUES (?, ?, ?, ?, ?, 'queue')",
+        (observation_id, profile_id, CONTEXT_SPLIT_KIND, payload, now_ms),
+    )
+    conn.commit()
+    return observation_id
 
 
 def list_observations(conn: sqlite3.Connection, profile_id: str, include_resolved: bool = False) -> list[dict[str, Any]]:

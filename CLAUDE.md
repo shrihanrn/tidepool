@@ -1093,38 +1093,57 @@ instead); a threshold resets its underlying counter to 0, handing the
 profile back the default behavior. 14 new tests (169 total, all
 passing).
 
+**§8.3 context-split detection is done — the second observation type in
+`observations.py`.** Deliberately reuses connected components (the same
+BFS primitive `clustering.py` uses) rather than a separate
+community-detection algorithm: two clusters found as *separate*
+connected components are "near-disconnected" from each other by
+construction (no qualifying edge between them, or they'd be one
+component). "Dense" is `MIN_CONTEXT_SIZE` (5) members; "sustained over
+roughly a week" is checked via the *oldest* reinforcement among a
+component's internal edges (`MIN_SUSTAINED_SPAN_MS`, 7 days) — a
+pattern from one busy afternoon can't qualify no matter how tightly
+connected. "Suggest once; if declined, don't re-suggest" is read
+literally, not "once per specific pair of clusters" (membership drifts
+over time, making a per-pair identity fragile to key on): at most one
+`context_split` observation ever exists per profile, full stop, checked
+before detection even runs. `resolve_observation` needed no new
+special-cased accept/decline handling — v1 execution ("separate browser
+windows") is entirely extension-side, so accepting just means the
+client executes it; nothing here changes engine state either way,
+unlike the reopen-bookmark flow's `bookmarked` flag. Runs in the same
+hourly `_observations_loop` as the reopen-bookmark detection. 9 new
+tests (178 total, all passing).
+
 **Still not started**: §8.1 (resource cost — blocked on app-side
 sensors sending real process data, same gap as `rundown.py`'s
-`resource_cost`), §8.3 (context-split detection), and the
-notification-delivery/rate-limiting layer described in §8's own intro —
-`notification_settings`/`notification_rate_limit` exist in the schema
-but nothing reads or writes them, and there's a real, unsolved
-architecture gap underneath that: bridge 2's server only ever responds
-to a request on the same connection — there's no mechanism yet for the
-engine to *push* an unprompted message to a connected client, which
-real notification delivery would need.
+`resource_cost`) and the notification-delivery/rate-limiting layer
+described in §8's own intro — `notification_settings`/
+`notification_rate_limit` exist in the schema but nothing reads or
+writes them, and there's a real, unsolved architecture gap underneath
+that: bridge 2's server only ever responds to a request on the same
+connection — there's no mechanism yet for the engine to *push* an
+unprompted message to a connected client, which real notification
+delivery would need.
 
 ### Next steps (engine track), in order
 
-`dock_order`/quit-candidate work and the learned-about-you ledger
-(previously top of this list) are both done — see above.
+`dock_order`/quit-candidate work, the learned-about-you ledger, and
+context-split detection (previously top of this list) are all done —
+see above.
 
-1. **§8.3 context-split detection** — no blockers, reuses
-   `clustering.py`'s connected-components approach (finding two dense,
-   near-disconnected clusters instead of merging small ones).
-2. **Deep clean mode** — recorded decision (see above), zero
+1. **Deep clean mode** — recorded decision (see above), zero
    implementation. No longer blocked (`request_organize`/
-   `request_rundown` are both stable now, which was the explicit gate)
-   but lower urgency than 1 above.
-3. **Notification delivery** — bigger and riskier than the above: a
+   `request_rundown` are both stable now, which was the explicit gate).
+2. **Notification delivery** — bigger and riskier than the above: a
    real, unsolved architecture gap underneath it (bridge 2's server
    only ever responds to a request on the same connection; no
    mechanism yet for the engine to push an unprompted message to a
    connected client).
-4. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
+3. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
    neither sensor sends real memory/CPU data, and that capability isn't
    in either cofounder's current task list. Parked until that changes.
-5. **The empty-group question, downgraded but not fully closed** — Lane
+4. **The empty-group question, downgraded but not fully closed** — Lane
    2's `organize_plan` execution (see "Extension-side execution" below)
    resolved the user-facing half: Chrome has no concept of an empty tab
    group, so a plan group with no members just has nothing to create or
@@ -1132,13 +1151,13 @@ real notification delivery would need.
    deleted, though — a real, still-open data-hygiene question (does a
    long-empty engine-side row ever get cleaned up), just no longer
    blocking anything visible.
-6. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+5. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
    for v1 per SPEC.md, both blocked on accessibility-API work in the
    app-side sensors (not the engine track itself) that doesn't exist
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-7. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+6. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity
    entry above). Title/domain matching is a deliberate interim stand-in,

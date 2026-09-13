@@ -41,9 +41,12 @@ async def _observations_loop(conn, profile_id: str) -> None:
     """
     while True:
         try:
-            created = observations.create_pending_observations(conn, profile_id, db.now_ms())
-            if created:
-                print(f"tidepool-engine: queued {len(created)} new observation(s)", file=sys.stderr)
+            now_ms = db.now_ms()
+            created_count = len(observations.create_pending_observations(conn, profile_id, now_ms))
+            if observations.create_context_split_observation(conn, profile_id, now_ms):
+                created_count += 1
+            if created_count:
+                print(f"tidepool-engine: queued {created_count} new observation(s)", file=sys.stderr)
         except Exception as e:  # noqa: BLE001 -- must not kill the loop
             print(f"tidepool-engine: observation detection failed: {e}", file=sys.stderr)
         await asyncio.sleep(60 * 60)
