@@ -345,6 +345,22 @@ cargo test
 # chrome://extensions → Developer mode → Load unpacked → select extension/
 ```
 
+### Verifying changes while building
+
+Claude should run whatever build/test command is needed to verify a
+change itself — engine tests (`cd engine && source .venv/bin/activate
+&& python -m pytest -v`), `cargo build`/`cargo test` in
+`app/src-tauri`, etc. — rather than telling the user to run it. Report
+the actual output, and if it fails, fix it (don't just report the
+failure and stop) unless the fix requires a product/architecture
+decision this file says to ask about first. The common mistake to avoid:
+running a Python test file directly, or via an editor's "run" button,
+without the `engine/.venv` virtualenv active first — this fails with
+`ModuleNotFoundError: No module named 'tidepool_engine'` even though
+the code and the install are both fine; always `cd engine && source
+.venv/bin/activate` (or the equivalent one-liner) before any `pytest`/
+`python -m tidepool_engine...` invocation.
+
 `app/src-tauri`'s GUI process spawns the engine as `python3 -m
 tidepool_engine.main` with `cwd` set to `../../engine` (see
 `spawn_engine()` in `app/src-tauri/src/lib.rs`) — this is a **dev-mode
