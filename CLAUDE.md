@@ -224,37 +224,21 @@ dependency, mirrors Saarang's Windows lane exactly:*
    allowlist approach as Saarang's item 2, same hard graceful-only
    requirement.
 3. macOS app-relaunch-by-bundle-id, for session restore.
-4. **New: real per-app resource sampling (§8.1)** — same task as
-   Saarang's item 4 above, same message contract
-   (`resource_cost.py`/`resource_sample`), same "sample only what
-   `app_sensor_macos.rs` already tracks, every few minutes" cadence, same
-   local pid/bundle-id→target_id map needed (mirrors `background.js`'s
-   `tabTargetIds`, which this file has no equivalent of yet). Starting
-   point for the macOS side: `proc_pid_rusage` (libproc, already
-   reachable the same way `CGEventSourceSecondsSinceLastEventType` was
-   declared directly against a framework in this file rather than
-   pulling in a new wrapper crate) with `RUSAGE_INFO_V4` —
-   `ri_resident_size` for memory, `ri_user_time`/`ri_system_time` deltas
-   between two samples for CPU% — verify against your own testing, this
-   is a starting point, not a spec. **Do not attempt a battery/energy
-   number** — macOS's real per-process energy-impact figure (what
-   Activity Monitor's Energy tab shows) comes from an internal API
-   without a clean public equivalent, a meaningfully bigger and separate
-   task; not in scope here, see CLAUDE.md's Current status entry for
-   §8.1 for why.
-5. **New: hover-detection feasibility spike, for a hover-stats UI idea
-   raised this session (not in SPEC.md).** Same task as Saarang's item 5
-   above, mirrored for macOS: the Accessibility API in place of UI
-   Automation. Investigate whether it can reliably enumerate Chrome's
-   tab-strip elements (via its accessibility tree) and the Dock's icon
-   elements, get each one's screen bounds + identifying text/bundle id,
-   and how brittle that is across a real Chrome update — this machine
-   already has `AXIsProcessTrusted` accessibility-permission experience
-   from the native-messaging investigation, which is a head start here.
-   Report findings plainly, "this doesn't work" included — the overlay
-   window itself is a separate, likely UI-track task once/if this is
-   confirmed viable (Tauri can create it cross-platform with no native
-   code; only the hover-detection is genuinely native).
+4. **New: real per-app resource sampling (§8.1) — done, verified live**,
+   see "macOS resource sampling" below for full detail. Used
+   `proc_pid_rusage`/`RUSAGE_INFO_V4` as suggested, via the dedicated
+   `libproc` crate rather than a hand-declared `extern "C"` (unlike
+   `CGEventSourceSecondsSinceLastEventType`'s single-function case, the
+   36-field `RUsageInfoV4` struct carried real risk of a silently-wrong
+   hand-rolled layout). **No battery/energy number was attempted**, per
+   the instruction — see CLAUDE.md's Current status entry for §8.1 for
+   why.
+5. **New: hover-detection feasibility spike — done, verdict: viable.**
+   See "Hover-detection feasibility spike (macOS)" below for full
+   findings. Short version: both Chrome's tab strip and the Dock's icons
+   are reliably enumerable via the Accessibility API, with real bounds
+   and identifying info, and the overlay-window part is confirmed
+   separate, later, likely-UI-track work as expected.
 6. Later, not now: macOS notarization (§14 step 6).
 
 *Lane 2 — extension-side JS, `extension/background.js`, genuinely
@@ -2251,3 +2235,174 @@ restore opens the right `https://<domain>` URL. This is real confidence
 in the logic, but not a substitute for a real loaded extension against
 real Chrome tab-group behavior — that verification is still open,
 pending the one manual click above.
+
+## macOS resource sampling (SPEC.md §8.1)
+
+`app_sensor_macos.rs` now samples real per-app memory/CPU and reports it
+with the exact `resource_sample` contract `resource_cost.py` already
+defined (`{"type": "resource_sample", "target_id", "ts", "memory_bytes",
+"cpu_percent"}`) — the sensor-side half of §8.1 that was "genuinely
+blocked" per the engine track's own framing.
+
+**A new local map this sensor didn't have before, mirroring
+`background.js`'s `tabTargetIds`.** Until now, `send_event`'s successful
+response was discarded outright — this sensor never learned the real
+`target_id` the engine resolved for a given app. `send_event` now reads
+the ack and records `bundle_id -> target_id` in
+`SensorState.bundle_id_to_target_id`; refactored the connect/send/
+error-handling boilerplate into a shared `send_to_engine` helper first
+(`send_event` and the new `send_resource_sample` both call it) rather
+than duplicating it. A resource sample can only ever be reported for a
+bundle id this map already has an entry for — an app never focused this
+session has nothing to attach a sample to, same "only act on what's
+actually known" principle as `flushCurrentFocus`/`onRemoved` in
+`background.js`.
+
+**Sampling runs on its own independent timer** (`RESOURCE_SAMPLE_INTERVAL_MS`,
+3 minutes, a starting guess in the same spirit as the engine's own
+`SAMPLE_STALENESS_MS`), deliberately decoupled from focus-switch/idle-poll
+cadence — resource cost matters most for apps sitting idle in the
+background, not just whatever's currently focused, so every tracked
+bundle id gets sampled every tick regardless of focus state. Routed
+through the same `SensorMsg`/worker-thread architecture as everything
+else in this file (a new `SampleTick` message from a third lightweight
+ticker thread), not a separate thread with its own state — keeps
+`bundle_id_to_target_id` and the CPU-delta bookkeeping below confined to
+the one thread that already owns all mutable sensor state, same
+reasoning as the existing idle-poll thread.
+
+**Memory is instantaneous (`ri_resident_size`); CPU% needs two samples.**
+`ri_user_time`/`ri_system_time` are cumulative nanosecond counters since
+process start, not a rate — a single reading says nothing about *recent*
+usage. `SensorState.resource_tracking` keeps the last `(pid, cpu_time_ns,
+sampled_at)` per bundle id; CPU% is `Δcpu_time / Δwall_time × 100` against
+the previous sample for the *same* pid. A pid mismatch (the app quit and
+relaunched since the last sample) resets the baseline instead of
+computing a nonsensical delta across two unrelated processes' histories —
+the first sample after a relaunch always reports memory only, with a real
+CPU% following on the next tick. Deliberately **not** clamped to 100%: a
+multi-threaded process can legitimately exceed one core's worth of CPU
+(Activity Monitor shows exactly this, e.g. "150%"), and clamping would
+misrepresent a genuinely CPU-heavy app as merely fully loaded.
+
+**Chose the `libproc` crate over a hand-declared `extern "C"`**, unlike
+this file's existing `CGEventSourceSecondsSinceLastEventType` precedent.
+That precedent is a single trivial function with no struct involved;
+`RUSAGE_INFO_V4` is a 36-field C struct, where a hand-rolled layout
+carries real risk of silently misreading a field at the wrong byte
+offset rather than erroring loudly — exactly the kind of correctness risk
+worth a real, actively-maintained, purpose-built dependency for, not the
+"avoid a dependency for four function calls" case that justified going
+straight to the framework elsewhere in this file. Brings in `bindgen`/
+`clang-sys` as build-time-only dependencies (needs a working `clang` at
+build time, already satisfied by Xcode Command Line Tools, which Rust on
+macOS requires anyway) — no runtime cost, no shipped-binary size impact.
+
+**Verified live against a real running engine and cross-checked against
+`ps`**: real memory readings for Finder (~46MB), Safari (~190-210MB), and
+FaceTime (~130MB) matched `ps aux`'s RSS column closely (FaceTime matched
+to within 1MB); the first sample for each app correctly reported
+`cpu_percent: null` with only `memory_bytes` set, and every sample after
+that reported a real, small (0.01-0.2%) CPU% consistent with mostly-idle
+apps; sampling correctly continued for a backgrounded app (FaceTime, not
+part of any deliberate test action) that had a target_id from an earlier
+real focus event, confirming "sample everything tracked, not just the
+focused app" actually behaves that way.
+
+## Hover-detection feasibility spike (macOS)
+
+Mirrors Saarang's Windows spike (UI Automation): can the Accessibility
+API reliably enumerate Chrome's tab strip and the Dock's icons for a
+hover-stats popup, with real bounds + identifying info? **Verdict:
+viable for both, with a documented performance characteristic worth
+knowing before building on it — not a "this doesn't work," but also not
+zero-cost.**
+
+**Chrome's tab strip is real, and reachable — once you look deep
+enough.** Each open tab is an `AXRadioButton` with `AXSubrole ==
+"AXTabButton"`, grouped under an `AXTabGroup`, with a real `AXTitle`
+(the page title — sometimes suffixed with Chrome's own "- Memory usage -
+N MB" text, apparently for tabs Chrome itself has flagged as inactive/
+memory-heavy, an incidental but relevant discovery for a hover-stats
+idea since Chrome is already surfacing something similar itself),
+`AXValue` (selected/not), and real `AXPosition`/`AXSize` in global screen
+coordinates via `AXValueGetValue` — the same coordinate frame
+`CGEventGetLocation` reports the cursor in, so a straight rectangle-
+containment check is all hit-testing needs, no coordinate translation.
+**Correction to an initial wrong hypothesis, recorded so it isn't
+repeated**: an early shallow (depth-3/5) tree walk found nothing but
+window-chrome buttons and briefly looked like Chrome needed some
+explicit "enable full accessibility" trick (`AXEnhancedUserInterface`,
+which in fact failed with `kAXErrorNotImplemented` when tried) — the
+real explanation, confirmed by going deeper, is far more mundane: the
+toolbar and tab strip simply sit ~6-8 plain `AXGroup` levels deep under
+the window (Chrome's Views framework nests containers heavily), not that
+any special activation call was required. A real implementation should
+search recursively for `AXSubrole == "AXTabButton"` rather than assume
+any fixed depth.
+
+**The Dock is simpler and cleaner than Chrome**: `AXUIElementCreateApplication(dockPid)`
+→ one `AXChildren` → one `AXList` → each icon is an `AXDockItem` (subrole
+`AXApplicationDockItem`/`AXSeparatorDockItem`/`AXTrashDockItem`), with
+`AXTitle`, real `AXPosition`/`AXSize`, and — better than expected —
+`AXURL` giving the actual `.app` bundle file URL directly (e.g.
+`file:///System/Applications/Mail.app/`), from which a real bundle
+identifier is resolvable even for an app that *isn't currently running*
+(a pinned-but-quit Dock icon has no `NSRunningApplication` to match
+against by pid, but does still have this). `AXIsApplicationRunning` is
+also directly available per item, no separate cross-reference needed. No
+lazy-tree/depth surprise here at all — the full list is immediately
+present two levels down.
+
+**Performance: a real, reusable-cache pattern, not a per-mouse-move
+scan.** A cold recursive tab-strip walk took ~95-160ms; every call after
+that against the same window dropped to 5-12ms regardless of tab count
+(measured at both 3 and 23 real open tabs) — consistent with Chrome
+caching parts of its own accessibility tree internally after first
+access, not something this investigation's code did itself. The Dock
+scan was fast from the start (~1-16ms for 32 real icons). **The real
+implication for a hover feature: cache each tab/icon's bounds once (or
+refresh on a relevant event/short timer), and do the actual per-mouse-
+move hit-test as a cheap in-memory rectangle check against that cache —
+never re-walk the live accessibility tree on every mouse movement.** This
+is a design constraint to build around, not a viability blocker.
+
+**Permission reality, worth knowing before anyone else hits this**:
+`AXIsProcessTrusted()` requires the *exact calling binary* to be granted
+Accessibility access in System Settings — granting a parent/wrapper
+process (in this investigation's case, "Claude Code," the terminal
+session's ultimate parent) did **not** extend trust to a `python3`
+child process it spawned; the actual interpreter binary
+(`/Library/.../bin/python3.14`) had to be added to the Accessibility
+list directly, by its real resolved path, before `AXIsProcessTrusted()`
+flipped to true and real cross-process AX calls stopped failing with
+`kAXErrorCannotComplete` (-25204 — notably *not* the more obviously-named
+`kAXErrorAPIDisabled`, a real, documented Apple API quirk worth
+recognizing on sight rather than debugging from scratch). Whatever
+process ends up making these calls for real (the Tauri GUI app itself,
+presumably) will need its own real, signed identity added the same way
+during onboarding — this is exactly the permission flow SPEC.md's own
+onboarding step already anticipates asking for, not new friction this
+feature invents.
+
+**Verified live against real running Chrome (23 real tabs) and the real
+Dock (32 real icons)**, including a genuine positive hit-test: the
+user's real mouse, hovering a real Dock/Chrome element, correctly
+matched against that element's live `AXPosition`/`AXSize` bounds via a
+plain rectangle-containment check.
+
+**Not done here, correctly out of scope**: the overlay window itself.
+Per the spike's own framing, that's separate, later, and likely the
+founder's own UI track — Tauri can create an always-on-top borderless
+window cross-platform with no native code; only the hover-detection
+this spike covers is genuinely native. **Brittleness across a real
+future Chrome update** is inherently something this pass can't test
+directly (there's only one Chrome version installed right now) — the
+specific subrole names (`AXTabButton`, `AXTabGroup`) and the Dock's
+`AXDockItem` structure are informed by community precedent (accessibility
+tools and screen-reader compatibility work have relied on this exact
+Chrome hierarchy for years, and `AXDockItem` has been stable since early
+Mac OS X accessibility APIs), not a guarantee — treat the recursive-
+subrole-search approach (not a fixed depth or fixed child index) as the
+resilience measure that already follows from this pass's own findings,
+not something still to design.
