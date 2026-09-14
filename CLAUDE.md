@@ -966,10 +966,11 @@ too: zero false positives against the real Tier 0 groups (nothing's over
 14 days stale yet, and nothing not-Tier-0 exists yet to evict).
 
 **Two organize modes (basic vs. an opt-in "deep clean" that can touch
-Tier 0 except pinned tabs) are a recorded decision, not yet built at
-all** — see the design-decision entry above. Everything described in
-this section is basic-mode behavior; deep clean doesn't exist in any
-form yet.
+Tier 0 except pinned tabs) were a recorded decision at this point in
+the project, not yet built** — see the design-decision entry above.
+Everything described in this section was basic-mode behavior only;
+deep clean didn't exist in any form yet. (It's since been built — see
+the dedicated "Deep clean mode" entry further down in Current status.)
 
 **Group ordering (§5.6) is also done now.** `ordering.py`'s
 `compute_group_order` ranks non-Tier-0 groups by `last_focused_at`
