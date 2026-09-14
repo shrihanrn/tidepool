@@ -208,12 +208,13 @@ def handle_sync_groups(conn: sqlite3.Connection, profile_id: str, message: dict[
 # responds honestly rather than silently no-opping.
 # request_organize/request_rundown/request_sessions/
 # request_session_restore used to be here too; all four are wired now,
-# alongside request_observations/resolve_observation (§8.2) and
-# request_ledger/delete_ledger_entry (§8.4) -- all new message names not
-# in the migration doc's original literal list -- message shapes are
-# explicitly marked OPEN there, refine during implementation).
+# alongside request_observations/resolve_observation (§8.2),
+# request_ledger/delete_ledger_entry (§8.4), and
+# set_notification_setting/set_notification_rate_limit (§8's push
+# guardrails) -- all new message names not in the migration doc's
+# original literal list -- message shapes are explicitly marked OPEN
+# there, refine during implementation).
 _NOT_YET_IMPLEMENTED = {
-    "set_notification_setting": "notification settings not implemented yet",
     "set_preference": "preferences not implemented yet",
 }
 
@@ -269,6 +270,21 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
         if not entry_id:
             return {"type": "error", "message": "delete_ledger_entry needs entry_id"}
         return ledger.delete_ledger_entry(conn, profile_id, entry_id)
+
+    if msg_type == "set_notification_setting":
+        kind = message.get("kind")
+        push_enabled = message.get("push_enabled")
+        if not kind or not isinstance(push_enabled, bool):
+            return {"type": "error", "message": "set_notification_setting needs kind and push_enabled (bool)"}
+        db.set_notification_setting(conn, profile_id, kind, push_enabled)
+        return {"type": "ack"}
+
+    if msg_type == "set_notification_rate_limit":
+        max_per_day = message.get("max_per_day")
+        if not isinstance(max_per_day, int) or isinstance(max_per_day, bool) or max_per_day < 0:
+            return {"type": "error", "message": "set_notification_rate_limit needs a non-negative integer max_per_day"}
+        db.set_notification_rate_limit(conn, profile_id, max_per_day)
+        return {"type": "ack"}
 
     if msg_type in _NOT_YET_IMPLEMENTED:
         return {"type": "error", "message": _NOT_YET_IMPLEMENTED[msg_type]}

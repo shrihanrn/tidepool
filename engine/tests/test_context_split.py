@@ -14,6 +14,7 @@ from tidepool_engine.observations import (
     MIN_SUSTAINED_SPAN_MS,
     create_context_split_observation,
     find_context_split_candidate,
+    list_observations,
 )
 
 
@@ -161,6 +162,22 @@ def test_second_call_never_creates_another_even_if_still_qualifying(conn):
 def test_no_observation_created_when_nothing_qualifies(conn):
     observation_id = create_context_split_observation(conn, "test-profile", now_ms=1000)
     assert observation_id is None
+
+
+def test_context_split_defaults_to_push(conn):
+    """SPEC.md §8's conservative default: context-split is the other of
+    the two kinds that push by default, per its own "rare -- realistically
+    fires once every week or two at most, so no fatigue risk from
+    frequency alone" reasoning."""
+    old_ts = 0
+    now = MIN_SUSTAINED_SPAN_MS + 10_000
+    _cluster(conn, "work", MIN_CONTEXT_SIZE, edge_ts=old_ts)
+    _cluster(conn, "personal", MIN_CONTEXT_SIZE, edge_ts=old_ts)
+    create_context_split_observation(conn, "test-profile", now_ms=now)
+
+    [observation] = list_observations(conn, "test-profile")
+    assert observation["channel"] == "push"
+    assert observation["pushed_at"] == now
 
 
 # --- bridge wiring ------------------------------------------------------------

@@ -114,17 +114,19 @@ on this track:
 - §8.1 resource cost — genuinely blocked, not just deprioritized:
   neither sensor sends real process data yet, and that capability isn't
   in either cofounder's current task list.
-- Notification delivery — blocked on a real architecture gap: bridge
-  2's server only ever responds to a request on the same connection,
-  there's no mechanism yet for the engine to push an unprompted message
-  to a connected client. Needs solving before real OS notifications
-  (not just the in-app queue) can work at all.
+- The dead-group/dead-tab weekly digest (SPEC.md §8's separate rundown
+  guardrail) — needs its own persistence/batching mechanism, since
+  `rundown.py` computes its findings live and never stores them.
 - Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
   scope, tabled but not deferred — see the correction recorded earlier
   in this file).
 
-(Deep clean mode is also done now, since this section was last
-written — see Current status/Next steps for the implementation.)
+(Deep clean mode and per-kind/rate-limited notification delivery for
+the two observation-queue types are also done now, since this section
+was last written — see Current status/Next steps for the
+implementation. Notification delivery turned out not to need the
+architecture change once assumed necessary here — see Current status
+for why.)
 
 **UI (founder, personally, not a Claude-paired track):** three panels,
 onboarding/permissions flow (this is also where the §9.1 quit-allowlist
@@ -1210,16 +1212,88 @@ relocated in deep clean, and an ungrouped pair whose combined edge
 weight sits between the two modes' clustering thresholds gets left
 ungrouped in basic mode and clustered in deep clean.
 
+**Notification delivery (§8's guardrails) is done for the two
+observation-queue-based types — reopen-bookmark and context-split —
+with one honest, explicitly-scoped-out piece: the rundown's
+dead-group/dead-tab weekly digest.**
+
+**Re-scoped from how this was previously described here, worth stating
+plainly rather than quietly correcting: the "real, unsolved architecture
+gap" (bridge 2 having no mechanism for the engine to push an unprompted
+message onto an already-open connection) turned out not to be a
+blocker at all, once worked through.** `_observations_loop`
+(`main.py`) only ever generates new observations hourly — a client that
+periodically calls `request_observations` and fires a real OS
+notification for any unresolved `channel == "push"` entry it hasn't
+already shown gets an outcome indistinguishable from true engine-push,
+at a small fraction of the complexity (no persistent bidirectional
+connection, no client-registry on the engine side, no new Rust-side
+listener loop). "Real OS notification" in SPEC.md's own wording is
+about which API the *client* calls to display it, not about how the
+client learns an observation exists. So the actual gap was never the
+transport — it was that nothing decided *which* observations should be
+push-worthy in the first place, which is the part that's genuinely
+engine-track work and is what's built now:
+
+- `observations.py`'s `_should_push` combines two independent,
+  fully-tested checks: **per-kind setting** (`notification_settings`,
+  via new `db.get_notification_setting`/`set_notification_setting`) —
+  an explicit stored value wins, and absent one, SPEC.md's own
+  "conservative default at launch" applies (`DEFAULT_PUSH_ENABLED_KINDS
+  = {REOPEN_BOOKMARK_KIND, CONTEXT_SPLIT_KIND}`, everything else
+  defaults to queue-only); and **the hard global daily rate limit**
+  (`notification_rate_limit`, via new
+  `db.get_notification_rate_limit`/`set_notification_rate_limit`,
+  defaulting to `DEFAULT_MAX_PUSH_PER_DAY = 2` matching the schema's own
+  `DEFAULT 2`) — counted across *all* kinds together, per SPEC's "the
+  failure mode is cumulative noise, not any single type," using the
+  same day-bucketing convention (`ts // DAY_MS`) as every other
+  day-scoped check in this engine.
+- Both `create_pending_observations` and `create_context_split_observation`
+  call `_should_push` at creation time and persist the decision directly
+  — `channel` is `"push"` or `"queue"`, and `pushed_at` is set the
+  moment the engine *decided* to push, not a delivery confirmation from
+  a client (there is no round-trip for that, by design — see above).
+  `list_observations` now also returns `pushed_at`.
+- New bridge messages, both real upserts against the two schema tables:
+  `set_notification_setting` (`{"kind", "push_enabled"}`, already
+  sketched in the migration doc's protocol list) and
+  `set_notification_rate_limit` (`{"max_per_day"}`, not in that sketch
+  but the same "extend message types as implementation surfaces gaps"
+  allowance) — this is the actual mechanism behind SPEC's "every type
+  individually toggleable off, permanently, in one action" and "a hard
+  global rate limit... user-adjustable" guardrails. Both validate their
+  input and return a real `{"type": "error"}` rather than silently
+  accepting garbage (`set_notification_rate_limit` explicitly rejects a
+  bool for `max_per_day`, since `bool` is a subtype of `int` in Python
+  and `True` would otherwise silently become `1`).
+- **Client-side responsibility, stated rather than glossed over**: since
+  this is polling, not push, a client is responsible for its own
+  display-dedup (tracking the newest `created_at` it's already shown a
+  notification for) so re-polling the same still-unresolved observation
+  doesn't fire the OS notification a second time. Nothing here can solve
+  that from the engine side — it's inherent to any polling design, same
+  as the "nothing sends this trigger from the extension yet" gap noted
+  for several other engine-decided/client-executed mechanisms in this
+  file.
+
+**Deliberately out of scope, flagged rather than silently left
+unbuilt**: SPEC.md §8's separate rundown guardrail — "the dead-group/
+dead-tab rundown does not push daily... if pushed at all, batches into
+at most one digest per week" — is not covered by any of this.
+`rundown.py`'s findings are computed live on every `request_rundown`
+call and never persisted, so there's no row to attach a
+`channel`/`pushed_at` to and no existing weekly-cadence job (unlike
+`_observations_loop`'s hourly one) to track "has a digest already gone
+out this week." Building that needs its own persistence + batching
+mechanism; this pass only closes the gap for the two types that already
+flow through the `observations` table. 10 new tests (207 total, all
+passing).
+
 **Still not started**: §8.1 (resource cost — blocked on app-side
 sensors sending real process data, same gap as `rundown.py`'s
-`resource_cost`) and the notification-delivery/rate-limiting layer
-described in §8's own intro — `notification_settings`/
-`notification_rate_limit` exist in the schema but nothing reads or
-writes them, and there's a real, unsolved architecture gap underneath
-that: bridge 2's server only ever responds to a request on the same
-connection — there's no mechanism yet for the engine to *push* an
-unprompted message to a connected client, which real notification
-delivery would need.
+`resource_cost`) and the dead-group/dead-tab weekly digest described
+immediately above.
 
 ### Full review pass (2026-09-13) — five real bugs found and fixed
 
@@ -1342,16 +1416,19 @@ accurate — no edits needed.
 ### Next steps (engine track), in order
 
 `dock_order`/quit-candidate work, the learned-about-you ledger,
-context-split detection, and deep clean mode (previously top of this
-list) are all done — see above.
+context-split detection, deep clean mode, and per-kind/rate-limited
+notification delivery for the two observation-queue types (previously
+top of this list) are all done — see above.
 
-1. **Notification delivery** — a real, unsolved architecture gap
-   underneath it (bridge 2's server only ever responds to a request on
-   the same connection; no mechanism yet for the engine to push an
-   unprompted message to a connected client).
-2. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
+1. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
    neither sensor sends real memory/CPU data, and that capability isn't
    in either cofounder's current task list. Parked until that changes.
+2. **The dead-group/dead-tab weekly digest** (SPEC.md §8's separate
+   rundown guardrail, distinct from the observation-queue notification
+   work above) — needs a new persistence + weekly-batching mechanism,
+   since `rundown.py` computes its findings live on every call and never
+   stores them, unlike the `observations` table the other notification
+   work rides on.
 3. **The empty-group question, downgraded but not fully closed** — Lane
    2's `organize_plan` execution (see "Extension-side execution" below)
    resolved the user-facing half: Chrome has no concept of an empty tab

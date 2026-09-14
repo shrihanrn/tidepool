@@ -590,6 +590,54 @@ def visit_count(conn: sqlite3.Connection, profile_id: str, target_id: str) -> in
     return raw + rolled_up
 
 
+def get_notification_setting(conn: sqlite3.Connection, profile_id: str, kind: str) -> Optional[bool]:
+    """None means "no explicit setting stored" -- observations.py applies
+    SPEC.md §8's conservative default (push-enabled only for the two
+    named types) rather than this function guessing at a default itself.
+    """
+    row = conn.execute(
+        "SELECT push_enabled FROM notification_settings WHERE profile_id = ? AND kind = ?", (profile_id, kind)
+    ).fetchone()
+    return bool(row[0]) if row is not None else None
+
+
+def set_notification_setting(conn: sqlite3.Connection, profile_id: str, kind: str, push_enabled: bool) -> None:
+    """SPEC.md §8's "every type individually toggleable off, permanently,
+    in one action" -- this is that one action's persistence."""
+    conn.execute(
+        """
+        INSERT INTO notification_settings (profile_id, kind, push_enabled)
+        VALUES (?, ?, ?)
+        ON CONFLICT(profile_id, kind) DO UPDATE SET push_enabled = excluded.push_enabled
+        """,
+        (profile_id, kind, int(push_enabled)),
+    )
+    conn.commit()
+
+
+def get_notification_rate_limit(conn: sqlite3.Connection, profile_id: str) -> Optional[int]:
+    """None means "no explicit limit stored" -- observations.py applies
+    its own default rather than this function guessing at one, same
+    convention as get_notification_setting above."""
+    row = conn.execute(
+        "SELECT max_per_day FROM notification_rate_limit WHERE profile_id = ?", (profile_id,)
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def set_notification_rate_limit(conn: sqlite3.Connection, profile_id: str, max_per_day: int) -> None:
+    """SPEC.md §8's "hard global rate limit... user-adjustable.\""""
+    conn.execute(
+        """
+        INSERT INTO notification_rate_limit (profile_id, max_per_day)
+        VALUES (?, ?)
+        ON CONFLICT(profile_id) DO UPDATE SET max_per_day = excluded.max_per_day
+        """,
+        (profile_id, max_per_day),
+    )
+    conn.commit()
+
+
 def list_groups(conn: sqlite3.Connection, profile_id: str) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
