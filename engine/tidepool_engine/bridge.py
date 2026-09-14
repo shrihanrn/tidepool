@@ -265,6 +265,12 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
             return {"type": "error", "message": "resolve_observation needs observation_id and resolution"}
         return observations.resolve_observation(conn, profile_id, observation_id, resolution, db.now_ms())
 
+    if msg_type == "request_time_share":
+        target_id = message.get("target_id")
+        if not target_id:
+            return {"type": "error", "message": "request_time_share needs target_id"}
+        return {"type": "time_share", "target_id": target_id, "share": scoring.time_share(conn, profile_id, target_id)}
+
     if msg_type == "request_ledger":
         return {"type": "ledger", "entries": ledger.build_ledger(conn, profile_id)}
 

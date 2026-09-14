@@ -1417,6 +1417,26 @@ above, and real per-process sampling on either sensor (the remaining
 half of §8.1, now that the engine side is done — see immediately
 above).
 
+**A tab's time-share ("what percent of your time was spent here versus
+everything else") is done — a product idea from this session, not
+something SPEC.md specifies, built for the hover-popup UI idea raised
+alongside the dock-clustering idea below.** `scoring.total_focus_ms`
+sums real, undecayed focus duration for one target across both data
+sources `target_score` already reads (raw `events` + rolled-up
+`event_daily_rollups`) — deliberately *not* decayed or log-scaled like
+`target_score`, since a literal "percent of your time" claim needs
+literal clock-time totals, not an engagement score. `scoring.time_share`
+divides a target's total by the profile's total across *every* tracked
+target (tabs, apps, and files together, not just other tabs — "versus
+everything else" read literally) and returns `None` rather than a
+fabricated `0%` when the profile has no recorded focus time at all yet.
+Wired as a new bridge message, `request_time_share`
+(`{"target_id"}` → `{"type": "time_share", "target_id", "share"}`) —
+a dedicated on-demand lookup rather than something batched into
+`rundown.py`, matching the hover interaction it's for: computed exactly
+when the user hovers, not pre-fetched for every target up front. 6 new
+tests (242 total, all passing).
+
 ### Full review pass (2026-09-13) — five real bugs found and fixed
 
 Requested explicitly, not incremental feature work: a line-by-line pass

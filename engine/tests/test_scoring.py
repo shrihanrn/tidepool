@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from tidepool_engine import bridge
 from tidepool_engine.db import DAY_MS, TargetInput, insert_event, migrate, upsert_target
 from tidepool_engine.scoring import (
     DEFAULT_HALF_LIFE_DAYS,
@@ -12,6 +13,8 @@ from tidepool_engine.scoring import (
     explain_last_focus,
     reinforcement_increment,
     target_score,
+    time_share,
+    total_focus_ms,
 )
 
 
@@ -114,3 +117,66 @@ def test_explain_last_focus_recent_vs_old(conn):
 
     conn.execute("UPDATE targets SET last_seen = ? WHERE id = ?", (now - 1000, target_id))
     assert explain_last_focus(conn, "test-profile", target_id, now) == "focused within the last day"
+
+
+# --- total_focus_ms / time_share (hover-popup "percent of your time") -------
+
+
+def test_total_focus_ms_sums_raw_events(conn):
+    target_id = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="A", url_hash="hash-e"))
+    insert_event(conn, "test-profile", target_id, "focus", ts=1000, duration_ms=30_000)
+    insert_event(conn, "test-profile", target_id, "focus", ts=2000, duration_ms=10_000)
+    # close/idle events must never contribute -- only real focus duration is "time spent."
+    insert_event(conn, "test-profile", target_id, "close", ts=3000, duration_ms=999_999)
+
+    assert total_focus_ms(conn, "test-profile", target_id) == 40_000
+
+
+def test_total_focus_ms_includes_rolled_up_history(conn):
+    target_id = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="A", url_hash="hash-f"))
+    insert_event(conn, "test-profile", target_id, "focus", ts=1000, duration_ms=10_000)
+    conn.execute(
+        "INSERT INTO event_daily_rollups (profile_id, target_id, day, focus_ms, visit_count) VALUES (?, ?, ?, ?, ?)",
+        ("test-profile", target_id, 5, 50_000, 3),
+    )
+
+    assert total_focus_ms(conn, "test-profile", target_id) == 60_000
+
+
+def test_time_share_is_none_with_no_recorded_focus_time(conn):
+    target_id = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="A", url_hash="hash-g"))
+    assert time_share(conn, "test-profile", target_id) is None
+
+
+def test_time_share_reflects_real_proportion_across_all_targets(conn):
+    a = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="A", url_hash="hash-h"))
+    b = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="B", url_hash="hash-i"))
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=30_000)
+    insert_event(conn, "test-profile", b, "focus", ts=2000, duration_ms=70_000)
+
+    assert time_share(conn, "test-profile", a) == pytest.approx(0.3)
+    assert time_share(conn, "test-profile", b) == pytest.approx(0.7)
+
+
+def test_time_share_counts_apps_toward_the_total_not_just_other_tabs(conn):
+    """"Versus everything else" means everything Tidepool tracks -- apps
+    and files included, not just other browser tabs."""
+    tab = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="Tab", url_hash="hash-j"))
+    app = upsert_target(conn, "test-profile", TargetInput(kind="app", title="App", app_bundle_id="com.example.app"))
+    insert_event(conn, "test-profile", tab, "focus", ts=1000, duration_ms=25_000)
+    insert_event(conn, "test-profile", app, "focus", ts=2000, duration_ms=75_000)
+
+    assert time_share(conn, "test-profile", tab) == pytest.approx(0.25)
+
+
+def test_bridge_request_time_share(conn):
+    a = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="A", url_hash="hash-k"))
+    b = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="B", url_hash="hash-l"))
+    insert_event(conn, "test-profile", a, "focus", ts=1000, duration_ms=10_000)
+    insert_event(conn, "test-profile", b, "focus", ts=2000, duration_ms=30_000)
+
+    response = bridge.handle_message(conn, "test-profile", {"type": "request_time_share", "target_id": a})
+    assert response == {"type": "time_share", "target_id": a, "share": pytest.approx(0.25)}
+
+    missing = bridge.handle_message(conn, "test-profile", {"type": "request_time_share"})
+    assert missing["type"] == "error"

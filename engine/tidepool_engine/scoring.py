@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from typing import Optional
 
 from .db import DAY_MS
 
@@ -91,6 +92,53 @@ def target_score(
         total += reinforcement_increment(focus_ms or 0) * decay_factor(now_ms - day_end_ms, half_life_days)
 
     return total
+
+
+def total_focus_ms(conn: sqlite3.Connection, profile_id: str, target_id: str) -> int:
+    """Real, undecayed total focus duration for one target -- the same
+    two data sources `target_score` reads (raw `events` + already-rolled-
+    up `event_daily_rollups`), just summed as literal milliseconds
+    instead of log-scaled and decayed. This is a real clock-time total,
+    not an engagement score -- `time_share` below needs literal time to
+    make a literal "percent of your time" claim honest.
+    """
+    raw = conn.execute(
+        "SELECT COALESCE(SUM(duration_ms), 0) FROM events WHERE profile_id = ? AND target_id = ? AND kind = 'focus'",
+        (profile_id, target_id),
+    ).fetchone()[0]
+    rolled_up = conn.execute(
+        "SELECT COALESCE(SUM(focus_ms), 0) FROM event_daily_rollups WHERE profile_id = ? AND target_id = ?",
+        (profile_id, target_id),
+    ).fetchone()[0]
+    return raw + rolled_up
+
+
+def time_share(conn: sqlite3.Connection, profile_id: str, target_id: str) -> Optional[float]:
+    """This target's share (0.0-1.0) of the profile's total recorded
+    focus time across *every* target it has ever tracked -- tabs, apps,
+    and files together, not just other tabs -- "what percent of your
+    time was spent here versus everything else," meant for a per-tab
+    hover popup (a product idea from this session, not from SPEC.md).
+    Deliberately a literal ratio of real clock-time totals, not a
+    decayed engagement score like `target_score` -- decaying a "percent
+    of your time" claim would make it stop being literally true.
+
+    Returns `None`, not `0.0`, if the profile has no recorded focus time
+    at all yet (would otherwise divide by zero) -- honest "no data" for
+    a brand-new profile rather than a fabricated 0%.
+    """
+    target_total = total_focus_ms(conn, profile_id, target_id)
+    profile_total = conn.execute(
+        """
+        SELECT
+            (SELECT COALESCE(SUM(duration_ms), 0) FROM events WHERE profile_id = ? AND kind = 'focus')
+            + (SELECT COALESCE(SUM(focus_ms), 0) FROM event_daily_rollups WHERE profile_id = ?)
+        """,
+        (profile_id, profile_id),
+    ).fetchone()[0]
+    if profile_total == 0:
+        return None
+    return target_total / profile_total
 
 
 def explain_last_focus(conn: sqlite3.Connection, profile_id: str, target_id: str, now_ms: int) -> str:
