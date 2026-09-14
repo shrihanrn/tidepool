@@ -75,6 +75,14 @@ SAME_DOMAIN_CONTENT_WEIGHT = 1.2
 RELATED_DOMAIN_CONTENT_WEIGHT = 0.6
 TITLE_KEYWORD_CONTENT_WEIGHT = 0.4
 
+# Dock clustering (see cluster_apps below) -- separate constants from
+# the tab-clustering ones above even though they start at the same
+# value, same "these answer different questions and may need to
+# diverge" reasoning already used for CONTEXT_SPLIT_EDGE_WEIGHT vs.
+# MIN_CLUSTER_EDGE_WEIGHT in observations.py.
+DOCK_CLUSTER_EDGE_WEIGHT = 1.0
+MIN_DOCK_CLUSTER_SIZE = 2
+
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
     "is", "are", "at", "by", "home", "new", "tab",
@@ -265,6 +273,106 @@ def cluster_ungrouped_targets(
         titles = [id_to_row[tid][1] for tid in component]
         domains = [id_to_row[tid][2] for tid in component]
         proposals.append({"target_ids": sorted(component), "suggested_name": suggest_cluster_name(titles, domains)})
+    return proposals
+
+
+def cluster_apps(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    now_ms: int,
+    min_edge_weight: float = DOCK_CLUSTER_EDGE_WEIGHT,
+    min_cluster_size: int = MIN_DOCK_CLUSTER_SIZE,
+) -> list[dict[str, Any]]:
+    """The dock-clustering idea raised this session (not in SPEC.md):
+    "press a button, group dock apps into named clusters." Same
+    connected-components-over-decayed-co-occurrence-weight algorithm as
+    `cluster_ungrouped_targets`, restricted to `kind = 'app'` targets --
+    but deliberately simpler in two ways:
+
+    - **No content-similarity signal.** `_content_similarity_weight`'s
+      same-domain/related-domain/shared-title-word signals were built
+      for browser tabs, where `domain` is a real, populated column. Apps
+      never have a `domain` (schema: "tabs only"), and app titles are
+      typically single distinct product names ("Slack", "Zoom") that
+      essentially never share a significant word the way two tabs about
+      the same topic might -- so behavioral co-occurrence is the only
+      signal that makes sense here, not a smaller version of the tab
+      logic with the domain half silently doing nothing.
+    - **No "ungrouped" filter.** Tabs have a `group_id` to be "ungrouped"
+      from; apps have no equivalent membership concept at all before
+      this function existed, so every eligible app is always a
+      candidate, not just ones lacking some prior assignment.
+
+    **`dock_manually_positioned = 1` apps are excluded**, mirroring
+    pinned-tab exclusion from `cluster_ungrouped_targets` -- an app the
+    user has manually fixed in the dock shouldn't be swept into an
+    automatically-computed cluster without consent, same Tier 0
+    reasoning applied everywhere else in this engine.
+
+    **Naming reuses `suggest_cluster_name` as-is, domains always `None`**
+    -- and will frequently fall back to "New Group" for apps, since the
+    word-overlap heuristic needs titles to share a significant word,
+    which distinct app names rarely do. An honest, known limitation
+    (same spirit as the domain heuristic's multi-part-TLD gap), not a
+    new problem invented by reusing this function -- revisit if naming
+    quality for dock clusters specifically turns out to matter before a
+    real naming mechanism exists.
+
+    Returns proposed clusters as `[{"target_ids": [...],
+    "suggested_name": ...}, ...]` -- a pure read, same as
+    `cluster_ungrouped_targets`. Deliberately does not persist anything:
+    there is no dock-cluster equivalent of `groups` yet, and inventing
+    one before the overlay UI that would consume it exists risks
+    guessing at a data model the UI doesn't actually want (e.g. maybe it
+    only ever wants a freshly computed clustering on each button press,
+    never a saved one). Revisit once that UI is real.
+    """
+    rows = conn.execute(
+        "SELECT id, title FROM targets WHERE profile_id = ? AND kind = 'app' AND dock_manually_positioned = 0",
+        (profile_id,),
+    ).fetchall()
+    app_ids = {row[0] for row in rows}
+    if len(app_ids) < min_cluster_size:
+        return []
+
+    id_to_title = {row[0]: row[1] for row in rows}
+
+    edge_rows = conn.execute(
+        "SELECT a_id, b_id, weight, last_reinforced FROM edges WHERE profile_id = ?", (profile_id,)
+    ).fetchall()
+
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    for a_id, b_id, weight, last_reinforced in edge_rows:
+        if a_id not in app_ids or b_id not in app_ids:
+            continue
+        decayed = weight * scoring.decay_factor(now_ms - last_reinforced)
+        if decayed >= min_edge_weight:
+            adjacency[a_id].add(b_id)
+            adjacency[b_id].add(a_id)
+
+    visited: set[str] = set()
+    components: list[set[str]] = []
+    for app_id in app_ids:
+        if app_id in visited or app_id not in adjacency:
+            continue
+        component: set[str] = set()
+        queue = deque([app_id])
+        while queue:
+            node = queue.popleft()
+            if node in visited:
+                continue
+            visited.add(node)
+            component.add(node)
+            queue.extend(adjacency[node] - visited)
+        if len(component) >= min_cluster_size:
+            components.append(component)
+
+    proposals = []
+    for component in components:
+        titles = [id_to_title[tid] for tid in component]
+        proposals.append(
+            {"target_ids": sorted(component), "suggested_name": suggest_cluster_name(titles, [None] * len(titles))}
+        )
     return proposals
 
 

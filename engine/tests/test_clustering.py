@@ -6,13 +6,16 @@ import sqlite3
 
 import pytest
 
+from tidepool_engine import bridge
 from tidepool_engine.clustering import (
+    DOCK_CLUSTER_EDGE_WEIGHT,
     MIN_CLUSTER_EDGE_WEIGHT,
     RELATED_DOMAIN_CONTENT_WEIGHT,
     SAME_DOMAIN_CONTENT_WEIGHT,
     TITLE_KEYWORD_CONTENT_WEIGHT,
     _content_similarity_weight,
     apply_clusters,
+    cluster_apps,
     cluster_ungrouped_targets,
     suggest_cluster_name,
 )
@@ -284,3 +287,99 @@ def test_apply_clusters_creates_groups_and_assigns_members_not_tier_0(conn):
         ).fetchone()
         assert stored_group_id == group_id
         assert manually_grouped == 0, "engine-created placement is not Tier 0 -- it can still be relocated later"
+
+
+# --- cluster_apps (dock clustering, a product idea from this session, --------
+# not in SPEC.md) --------------------------------------------------------------
+
+
+def _app(conn, bundle_id, title="App"):
+    return upsert_target(conn, "test-profile", TargetInput(kind="app", title=title, app_bundle_id=bundle_id))
+
+
+def test_two_strongly_connected_apps_form_a_cluster(conn):
+    a = _app(conn, "com.example.a", title="Slack")
+    b = _app(conn, "com.example.b", title="Zoom")
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+
+    proposals = cluster_apps(conn, "test-profile", now_ms=1000)
+
+    assert len(proposals) == 1
+    assert set(proposals[0]["target_ids"]) == {a, b}
+
+
+def test_edge_below_threshold_does_not_cluster_apps(conn):
+    a = _app(conn, "com.example.a", title="Slack")
+    b = _app(conn, "com.example.b", title="Zoom")
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT - 0.5)
+
+    assert cluster_apps(conn, "test-profile", now_ms=1000) == []
+
+
+def test_manually_positioned_app_is_never_swept_into_a_dock_cluster(conn):
+    """Same Tier 0 reasoning as pinned tabs being excluded from
+    cluster_ungrouped_targets -- an app the user has manually fixed in
+    the dock shouldn't be auto-assigned to a cluster without consent."""
+    fixed = _app(conn, "com.example.fixed", title="Slack")
+    conn.execute("UPDATE targets SET dock_manually_positioned = 1 WHERE id = ?", (fixed,))
+    other = _app(conn, "com.example.other", title="Zoom")
+    reinforce_edge(conn, "test-profile", fixed, other, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+
+    assert cluster_apps(conn, "test-profile", now_ms=1000) == [], "no eligible partner remains once the fixed app is excluded"
+
+
+def test_tabs_are_never_included_in_dock_clusters(conn):
+    """The inverse of cluster_ungrouped_targets excluding apps -- Chrome
+    tabs have no place in a dock-icon clustering, and there's no
+    "content" signal here that could accidentally pull one in anyway."""
+    app_a = _app(conn, "com.example.a", title="Slack")
+    app_b = _app(conn, "com.example.b", title="Zoom")
+    tab = upsert_target(conn, "test-profile", TargetInput(kind="tab", title="A Tab", url_hash="hash-tab"))
+    reinforce_edge(conn, "test-profile", app_a, app_b, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+    reinforce_edge(conn, "test-profile", app_a, tab, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+
+    [proposal] = cluster_apps(conn, "test-profile", now_ms=1000)
+    assert tab not in proposal["target_ids"]
+    assert set(proposal["target_ids"]) == {app_a, app_b}
+
+
+def test_decayed_edge_weight_is_used_for_dock_clustering_too(conn):
+    a = _app(conn, "com.example.a", title="Slack")
+    b = _app(conn, "com.example.b", title="Zoom")
+    # A large raw weight, reinforced long enough ago that it must have
+    # decayed below threshold by `now` -- same decay-at-query-time
+    # requirement as every other clustering/scoring path in this engine.
+    reinforce_edge(conn, "test-profile", a, b, ts=0, weight_delta=1000.0)
+
+    seventeen_years_ms = 17 * 365 * 24 * 60 * 60 * 1000
+    assert cluster_apps(conn, "test-profile", now_ms=seventeen_years_ms) == []
+
+
+def test_naming_falls_back_to_generic_for_dissimilar_app_titles(conn):
+    """Honest, expected limitation: suggest_cluster_name's word-overlap
+    heuristic needs shared significant words, which distinct app names
+    (unlike tab titles about the same topic) essentially never have."""
+    a = _app(conn, "com.example.a", title="Slack")
+    b = _app(conn, "com.example.b", title="Zoom")
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+
+    [proposal] = cluster_apps(conn, "test-profile", now_ms=1000)
+    assert proposal["suggested_name"] == "New Group"
+
+
+def test_bridge_request_dock_clusters(conn):
+    from tidepool_engine.db import now_ms
+
+    a = _app(conn, "com.example.a", title="Slack")
+    b = _app(conn, "com.example.b", title="Zoom")
+    # request_dock_clusters reads real wall-clock time internally (it
+    # takes no now_ms parameter, unlike the pure cluster_apps function
+    # tested above), so the edge needs a recent timestamp -- an old one
+    # like the other tests in this file use would decay away by the
+    # time this handler actually runs.
+    reinforce_edge(conn, "test-profile", a, b, ts=now_ms(), weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+
+    response = bridge.handle_message(conn, "test-profile", {"type": "request_dock_clusters"})
+    assert response["type"] == "dock_clusters"
+    assert len(response["clusters"]) == 1
+    assert set(response["clusters"][0]["target_ids"]) == {a, b}

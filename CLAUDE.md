@@ -1479,6 +1479,43 @@ a dedicated on-demand lookup rather than something batched into
 when the user hovers, not pre-fetched for every target up front. 6 new
 tests (242 total, all passing).
 
+**Dock clustering's engine half is done — `clustering.cluster_apps`,
+the decision logic for the "press a button, group dock apps into named
+clusters" idea raised this session (not in SPEC.md).** Same connected-
+components-over-decayed-co-occurrence-weight algorithm as
+`cluster_ungrouped_targets`, restricted to `kind = 'app'` targets, but
+deliberately simpler in two ways: no content-similarity signal (apps
+have no `domain`, and distinct app titles essentially never share a
+significant word the way two tabs about the same topic might, so
+behavioral co-occurrence is the only signal that makes sense), and no
+"ungrouped" filter (apps have no membership concept to be ungrouped
+from — every eligible app is always a candidate). New, separate
+constants (`DOCK_CLUSTER_EDGE_WEIGHT`/`MIN_DOCK_CLUSTER_SIZE`, same
+starting value as the tab-clustering ones but independently tunable,
+same reasoning as `CONTEXT_SPLIT_EDGE_WEIGHT` being its own constant).
+`dock_manually_positioned = 1` apps are excluded, mirroring pinned-tab
+exclusion — an app the user has manually fixed in the dock shouldn't be
+swept into a computed cluster without consent. Naming reuses
+`suggest_cluster_name` as-is (domains always `None`) and will
+frequently fall back to "New Group" for apps, an honest, known
+limitation rather than a new naming mechanism invented for this one
+case. Wired as a new bridge message, `request_dock_clusters` → `{"type":
+"dock_clusters", "clusters": [...]}`.
+
+**Deliberately does not persist anything — a pure read, same as
+`cluster_ungrouped_targets` before `apply_clusters`.** There's no
+dock-cluster equivalent of the `groups` table, and inventing one now
+risks guessing at a data model the not-yet-built overlay UI might not
+even want (it may only ever want a freshly computed clustering on each
+button press, never a saved one) — revisit once that UI exists and
+actually needs one. The overlay window itself is separate, likely
+UI-track work (Tauri can create an always-on-top window cross-platform
+with no native code); Saarang's and Mukil's new hover-detection
+feasibility spikes (see their task lists above) are about the *other*
+idea from this session (a hover popup anchored to real Chrome tabs/OS
+dock icons) and are independent of this — dock clustering doesn't need
+either spike to land. 7 new tests (249 total, all passing).
+
 ### Full review pass (2026-09-13) — five real bugs found and fixed
 
 Requested explicitly, not incremental feature work: a line-by-line pass

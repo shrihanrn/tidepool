@@ -33,7 +33,21 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, ledger, maintenance, observations, organize, resource_cost, rules, rundown, scoring, sessions
+from . import (
+    clustering,
+    db,
+    graph,
+    hashing,
+    ledger,
+    maintenance,
+    observations,
+    organize,
+    resource_cost,
+    rules,
+    rundown,
+    scoring,
+    sessions,
+)
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -264,6 +278,9 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
         if not observation_id or not resolution:
             return {"type": "error", "message": "resolve_observation needs observation_id and resolution"}
         return observations.resolve_observation(conn, profile_id, observation_id, resolution, db.now_ms())
+
+    if msg_type == "request_dock_clusters":
+        return {"type": "dock_clusters", "clusters": clustering.cluster_apps(conn, profile_id, db.now_ms())}
 
     if msg_type == "request_time_share":
         target_id = message.get("target_id")
