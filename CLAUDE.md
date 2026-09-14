@@ -1758,11 +1758,36 @@ On every foreground change it flushes the previous app's dwell time as a
 `focus` event (mirroring `extension/background.js`'s flush-on-switch
 pattern for tabs exactly); after 3 minutes with no input it flushes the
 current app and sends an `idle` event, then starts a fresh focus period
-whenever input resumes. Both thresholds (idle poll interval, idle
-threshold) are untuned starting points, same spirit as `background.js`'s
-`MIN_FOCUS_DURATION_MS`. Sleep and session lock/unlock are handled as
+whenever input resumes. Sleep and session lock/unlock are handled as
 their own, more immediate transitions on top of this no-input timer —
 see "Sleep and lock are real transitions, not an idle-timer guess" below.
+
+**Thresholds calibrated against a real day of usage, not left as
+first-guess numbers.** `IDLE_THRESHOLD_MS` (3 min), `MIN_FOCUS_DURATION_MS`/
+`MIN_TITLE_CHANGE_INTERVAL_MS` (750ms), and `IDLE_POLL_INTERVAL_MS` (1s)
+started as untuned guesses, same spirit as `background.js`'s
+`MIN_FOCUS_DURATION_MS`. Checked against ~10 hours of real, continuous
+usage (not synthetic tests) and kept unchanged — the data gave no reason
+to move them:
+
+- Every one of the 5 idle transitions that fired that day was preceded
+  by a genuinely long real absence before the next resume (297s, ~4.6h,
+  ~3h, ~1.7h, 167s) — no instance of idle firing while still plausibly
+  reading/engaged, so 3 minutes isn't too eager.
+- 29 of ~99 focus events landed under 2s, but 26 of those (90%) were
+  `chrome.exe` — almost certainly Gmail's tab, whose title flickers
+  between states, which is `MIN_TITLE_CHANGE_INTERVAL_MS`'s debounce
+  mechanism correctly chunking a real, sustained session into ~750-970ms
+  slices rather than losing that time (see the debounce section above).
+  Only 3 short events all day belonged to a non-browser app — isolated
+  single blips, not a pattern suggesting the noise floor is too
+  permissive.
+
+Confirmed against the day's actual subjective experience too, not just
+the numbers — nothing felt off. Revisit if a future day of real use
+shows a different pattern; this isn't a claim these are the permanently
+correct values, only that a real day of data didn't contradict the
+original guesses.
 
 It contains its own small `EngineClient` (TCP, newline-delimited JSON,
 one request per response) — a deliberate duplicate of the one in
