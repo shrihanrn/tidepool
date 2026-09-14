@@ -45,6 +45,8 @@ async def _observations_loop(conn, profile_id: str) -> None:
             created_count = len(observations.create_pending_observations(conn, profile_id, now_ms))
             if observations.create_context_split_observation(conn, profile_id, now_ms):
                 created_count += 1
+            if observations.create_dead_weight_digest_observation(conn, profile_id, now_ms):
+                created_count += 1
             if created_count:
                 print(f"tidepool-engine: queued {created_count} new observation(s)", file=sys.stderr)
         except Exception as e:  # noqa: BLE001 -- must not kill the loop

@@ -124,18 +124,20 @@ observation doesn't fire the OS notification twice -- a client-side
 concern inherent to any polling design, not something this module can
 solve on its own.
 
-**Deliberately out of scope here, and worth flagging rather than
-silently leaving unbuilt:** SPEC.md §8's rundown guardrail ("the
+**§8's separate rundown guardrail is also done now** (was flagged here
+as out of scope in an earlier pass through this file): "the
 dead-group/dead-tab rundown does not push daily... if pushed at all,
-batches into at most one digest per week") is NOT covered by any of
-this. `rundown.py`'s dead-group/dead-tab/quick-lookup/quit-candidate
-findings are computed live on every `request_rundown` call and never
-persisted anywhere -- there is no row to attach a `channel`/`pushed_at`
-to, and no existing weekly-cadence job (unlike `_observations_loop`'s
-hourly one) to decide "has a digest already gone out this week." Building
-that needs a new persistence + batching mechanism of its own; this pass
-only closes the gap for the two observation-queue-based types that
-already flow through the `observations` table.
+batches into at most one digest per week." `find_dead_weight_digest_candidate`/
+`create_dead_weight_digest_observation` persist a `DEAD_WEIGHT_DIGEST_KIND`
+observation through this same table, gated by its own dedicated
+`DEAD_WEIGHT_DIGEST_MIN_INTERVAL_MS` (7 days) check -- deliberately
+stricter than, and independent of, the shared daily rate limit above,
+since that limit alone would happily let a fresh digest through once a
+day, exactly the "running stream of individual pings" SPEC.md says not
+to build. Not in `DEFAULT_PUSH_ENABLED_KINDS`, so it defaults to
+queue-only like every kind SPEC.md doesn't explicitly name as a launch
+default. See its own docstring below for the detection logic (shared
+with `rundown.py`, so the digest and the Now panel can never disagree).
 """
 
 from __future__ import annotations
@@ -147,7 +149,7 @@ import uuid
 from collections import defaultdict, deque
 from typing import Any, Optional
 
-from . import db, graph, scoring
+from . import db, graph, maintenance, scoring
 
 REOPEN_BOOKMARK_KIND = "reopen_bookmark_offer"
 
@@ -205,6 +207,10 @@ MIN_CONTEXT_SIZE = 5
 # reinforcement among a component's internal edges must be at least
 # this old.
 MIN_SUSTAINED_SPAN_MS = 7 * db.DAY_MS
+
+DEAD_WEIGHT_DIGEST_KIND = "dead_weight_digest"
+# SPEC.md §8's own words, literally: "at most one digest per week."
+DEAD_WEIGHT_DIGEST_MIN_INTERVAL_MS = 7 * db.DAY_MS
 
 # SPEC.md §8's "conservative default notification set at launch": only
 # these two kinds default to push-enabled when no explicit
@@ -456,6 +462,88 @@ def create_context_split_observation(conn: sqlite3.Connection, profile_id: str, 
         "INSERT INTO observations (id, profile_id, kind, payload, created_at, channel, pushed_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (observation_id, profile_id, CONTEXT_SPLIT_KIND, payload, now_ms, "push" if push else "queue", now_ms if push else None),
+    )
+    conn.commit()
+    return observation_id
+
+
+def find_dead_weight_digest_candidate(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> Optional[dict[str, Any]]:
+    """SPEC.md §8's separate rundown guardrail (not §8.2/§8.3): "the
+    dead-group/dead-tab rundown does not push daily... if pushed at
+    all, batches into at most one digest per week." This is a stricter
+    gate than the shared global daily rate limit (`_should_push` below)
+    -- that limit resets every day and would happily let a fresh digest
+    through once every 24 hours if nothing else stopped it, which is
+    exactly the "running stream of individual pings" SPEC.md says not
+    to build. `DEAD_WEIGHT_DIGEST_MIN_INTERVAL_MS` (7 days) is that
+    separate, dedicated gate: checked against the most recent digest
+    *of any resolution* (accepted, declined, or still pending), the
+    same "regardless of how it's been resolved" reading
+    `create_context_split_observation` already applies to its own
+    once-ever gate, just weekly instead of once-ever here.
+
+    Pure read, same detection logic `rundown.py` uses
+    (`maintenance.maintain_groups(dry_run=True)` +
+    `maintenance.find_dead_groups`) so the digest can never disagree
+    with what the Now panel itself shows. Returns `None` if a digest
+    went out within the last week, or if it's been long enough but
+    there's nothing dead to report -- an empty "you have 0 stale
+    things" digest would be pure noise, not a useful summary.
+    """
+    last_digest_row = conn.execute(
+        "SELECT MAX(created_at) FROM observations WHERE profile_id = ? AND kind = ?",
+        (profile_id, DEAD_WEIGHT_DIGEST_KIND),
+    ).fetchone()
+    last_digest_at = last_digest_row[0]
+    if last_digest_at is not None and now_ms - last_digest_at < DEAD_WEIGHT_DIGEST_MIN_INTERVAL_MS:
+        return None
+
+    maintenance_result = maintenance.maintain_groups(conn, profile_id, now_ms, dry_run=True)
+    dead_group_ids = [g["group_id"] for g in maintenance.find_dead_groups(conn, profile_id, now_ms)]
+    dead_tab_ids = [t["target_id"] for t in maintenance_result["dead_weight"]]
+    quick_lookup_ids = [t["target_id"] for t in maintenance_result["quick_lookup"]]
+
+    if not dead_group_ids and not dead_tab_ids and not quick_lookup_ids:
+        return None
+
+    return {
+        "dead_group_ids": dead_group_ids,
+        "dead_tab_ids": dead_tab_ids,
+        "quick_lookup_ids": quick_lookup_ids,
+        "explanation": (
+            f"{len(dead_group_ids)} dead groups, {len(dead_tab_ids)} dead tabs, "
+            f"{len(quick_lookup_ids)} quick-lookup tabs"
+        ),
+    }
+
+
+def create_dead_weight_digest_observation(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> Optional[str]:
+    """Persists the weekly digest, if `find_dead_weight_digest_candidate`
+    finds one due. Needs no special-cased accept/decline handling in
+    `resolve_observation` -- like context-split's v1 execution, this is
+    purely informational (act on it via the real rundown/organize/clear
+    actions, not through this observation), so resolving it either way
+    never needs to change any other engine state.
+    """
+    candidate = find_dead_weight_digest_candidate(conn, profile_id, now_ms)
+    if candidate is None:
+        return None
+
+    observation_id = str(uuid.uuid4())
+    payload = json.dumps(candidate)
+    push = _should_push(conn, profile_id, DEAD_WEIGHT_DIGEST_KIND, now_ms)
+    conn.execute(
+        "INSERT INTO observations (id, profile_id, kind, payload, created_at, channel, pushed_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            observation_id,
+            profile_id,
+            DEAD_WEIGHT_DIGEST_KIND,
+            payload,
+            now_ms,
+            "push" if push else "queue",
+            now_ms if push else None,
+        ),
     )
     conn.commit()
     return observation_id

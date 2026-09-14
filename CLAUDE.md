@@ -118,19 +118,17 @@ on this track:
   either cofounder's current task list. See Current status for the
   concrete message shape a sensor would send against, if either track
   picks this up.
-- The dead-group/dead-tab weekly digest (SPEC.md §8's separate rundown
-  guardrail) — needs its own persistence/batching mechanism, since
-  `rundown.py` computes its findings live and never stores them.
 - Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
   scope, tabled but not deferred — see the correction recorded earlier
   in this file).
 
-(Deep clean mode and per-kind/rate-limited notification delivery for
-the two observation-queue types are also done now, since this section
-was last written — see Current status/Next steps for the
-implementation. Notification delivery turned out not to need the
-architecture change once assumed necessary here — see Current status
-for why.)
+(Deep clean mode, per-kind/rate-limited notification delivery for the
+two observation-queue types, dock-clustering decision logic and naming,
+per-tab time-share, and the dead-group/dead-tab weekly digest are also
+done now, since this section was last written — see Current
+status/Next steps for the implementation. Notification delivery turned
+out not to need the architecture change once assumed necessary here —
+see Current status for why.)
 
 **UI (founder, personally, not a Claude-paired track):** three panels,
 onboarding/permissions flow (this is also where the §9.1 quit-allowlist
@@ -1454,10 +1452,10 @@ theoretical.
   the execution isn't" gap before Saarang/Mukil picked it up. 29 new
   tests across both passes (236 total, all passing).
 
-**Still not started**: the dead-group/dead-tab weekly digest described
-above, and real per-process sampling on either sensor (the remaining
-half of §8.1, now that the engine side is done — see immediately
-above).
+**Still not started**: real per-process sampling on either sensor (the
+remaining half of §8.1, now that the engine side is done — see
+immediately above). The dead-group/dead-tab weekly digest is done now
+too — see further down.
 
 **A tab's time-share ("what percent of your time was spent here versus
 everything else") is done — a product idea from this session, not
@@ -1533,6 +1531,31 @@ idea from this session (a hover popup anchored to real Chrome tabs/OS
 dock icons) and are independent of this — dock clustering doesn't need
 either spike to land. 15 new tests across both passes (256 total, all
 passing).
+
+**The dead-group/dead-tab weekly digest is done — SPEC.md §8's own
+separate rundown guardrail** ("does not push daily... if pushed at all,
+batches into at most one digest per week"), previously flagged in this
+file as the one remaining piece of notification delivery.
+`observations.find_dead_weight_digest_candidate`/
+`create_dead_weight_digest_observation` add a new `DEAD_WEIGHT_DIGEST_KIND`
+observation, persisted through the same `observations` table (and so
+automatically getting the same per-kind-setting/global-rate-limit
+mechanism as reopen-bookmark/context-split) — but gated by its own
+dedicated `DEAD_WEIGHT_DIGEST_MIN_INTERVAL_MS` (7 days) check first,
+independent of and stricter than the shared daily rate limit, since
+that limit alone would happily let a fresh digest through once a day.
+Not in `DEFAULT_PUSH_ENABLED_KINDS`, so it defaults to queue-only like
+every kind SPEC.md doesn't explicitly name as a launch default —
+correct per spec, which only carves out reopen-bookmark and
+context-split. Detection reuses the exact same functions `rundown.py`
+already calls (`maintenance.maintain_groups(dry_run=True)` +
+`maintenance.find_dead_groups`), so the digest can never disagree with
+what the Now panel itself shows, and skips creating anything if there's
+genuinely nothing dead to report — an empty "0 stale things" digest
+would be noise, not a summary. Wired into `main.py`'s existing hourly
+`_observations_loop` alongside the other two detection calls; the
+7-day gate is checked inside the detection function itself, not by the
+loop's cadence. 7 new tests (263 total, all passing).
 
 ### Full review pass (2026-09-13) — five real bugs found and fixed
 
@@ -1656,10 +1679,10 @@ accurate — no edits needed.
 
 `dock_order`/quit-candidate work, the learned-about-you ledger,
 context-split detection, deep clean mode, per-kind/rate-limited
-notification delivery for the two observation-queue types, and §8.1
-resource cost's engine-side half (storage + the `resource_sample`
-message contract + quit-candidate/rundown wiring — previously top of
-this list) are all done — see above.
+notification delivery for the two observation-queue types, §8.1
+resource cost's engine-side half, dock-clustering decision logic and
+naming, per-tab time-share, and the dead-group/dead-tab weekly digest
+(previously top of this list) are all done — see above.
 
 1. **§8.1 resource cost, the remaining sensor-side half** — genuinely
    blocked, not just deprioritized: neither sensor calls any OS
@@ -1667,13 +1690,7 @@ this list) are all done — see above.
    cofounder's current task list. Not an engine-track task once picked
    up — `resource_cost.py`'s `resource_sample` message contract is
    ready to receive it. Parked until a sensor track takes it on.
-2. **The dead-group/dead-tab weekly digest** (SPEC.md §8's separate
-   rundown guardrail, distinct from the observation-queue notification
-   work above) — needs a new persistence + weekly-batching mechanism,
-   since `rundown.py` computes its findings live on every call and never
-   stores them, unlike the `observations` table the other notification
-   work rides on.
-3. **The empty-group question, downgraded but not fully closed** — Lane
+2. **The empty-group question, downgraded but not fully closed** — Lane
    2's `organize_plan` execution (see "Extension-side execution" below)
    resolved the user-facing half: Chrome has no concept of an empty tab
    group, so a plan group with no members just has nothing to create or
@@ -1681,13 +1698,13 @@ this list) are all done — see above.
    deleted, though — a real, still-open data-hygiene question (does a
    long-empty engine-side row ever get cleaned up), just no longer
    blocking anything visible.
-4. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
+3. **File tracking (§10.1) and window layout (§10.2)** — both in-scope
    for v1 per SPEC.md, both blocked on accessibility-API work in the
    app-side sensors (not the engine track itself) that doesn't exist
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-5. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
+4. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
    v1 scope ("co-occurrence graph + on-device embeddings"), not an
    optional deferred item (see the correction in the content-similarity
    entry above). Title/domain matching is a deliberate interim stand-in,
