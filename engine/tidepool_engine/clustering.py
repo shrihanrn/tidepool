@@ -89,6 +89,103 @@ _STOPWORDS = {
 }
 _SUBDOMAIN_PREFIXES = {"www", "docs", "mail", "app", "us", "web", "my"}
 
+# A dominant category needs to clear the same bar as a dominant domain
+# for tab clustering -- strictly more than half the cluster, so a 50/50
+# split between two categories never falsely claims to be "dominant."
+DOMINANT_CATEGORY_RATIO = 0.5
+
+# A curated, deliberately incomplete map of well-known apps to a
+# category -- same spirit as `app_sensor.rs`'s BROWSER_EXE_NAMES: a
+# starting point to extend as real usage surfaces gaps, not an attempt
+# at an exhaustive app database. Best-effort identifiers, not
+# exhaustively verified against every real install (a bundle id can
+# vary by distribution channel, e.g. Mac App Store vs. direct download)
+# -- a miss here is silent and harmless: it just means this app doesn't
+# contribute to a dominant-category vote, falling through to
+# `_join_app_names`'s always-accurate fallback below, never a crash or
+# a wrong category. Keyed by macOS bundle id (exact match) or a Windows
+# exe file name (lowercase, matched the same file-name-suffix way
+# `resource_cost.is_browser_app_bundle_id` already matches browsers,
+# since a Windows app_bundle_id is a full exe path, not a bare name).
+_APP_CATEGORIES: dict[str, str] = {
+    # Communication
+    "com.tinyspeck.slackmacgap": "Communication",
+    "slack.exe": "Communication",
+    "us.zoom.xos": "Communication",
+    "zoom.exe": "Communication",
+    "com.microsoft.teams2": "Communication",
+    "com.microsoft.teams": "Communication",
+    "teams.exe": "Communication",
+    "ms-teams.exe": "Communication",
+    "com.hnc.Discord": "Communication",
+    "discord.exe": "Communication",
+    # Development
+    "com.microsoft.VSCode": "Development",
+    "code.exe": "Development",
+    "com.jetbrains.intellij": "Development",
+    "idea64.exe": "Development",
+    "com.jetbrains.pycharm": "Development",
+    "pycharm64.exe": "Development",
+    "com.apple.Terminal": "Development",
+    "com.googlecode.iterm2": "Development",
+    # Design
+    "com.figma.Desktop": "Design",
+    "figma.exe": "Design",
+    "com.bohemiancoding.sketch3": "Design",
+    # Productivity
+    "notion.id": "Productivity",
+    "notion.exe": "Productivity",
+    "com.apple.iCal": "Productivity",
+    # Entertainment
+    "com.spotify.client": "Entertainment",
+    "spotify.exe": "Entertainment",
+}
+
+
+def _category_for_app_bundle_id(app_bundle_id: Optional[str]) -> Optional[str]:
+    if not app_bundle_id:
+        return None
+    if app_bundle_id in _APP_CATEGORIES:
+        return _APP_CATEGORIES[app_bundle_id]
+    file_name = app_bundle_id.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return _APP_CATEGORIES.get(file_name)
+
+
+def _join_app_names(titles: list[str]) -> str:
+    """Literally names the cluster's actual members -- always accurate
+    by construction, since it isn't inferring anything, just describing
+    what's really inside. This is `suggest_dock_cluster_name`'s fallback
+    when no category dominates, replacing what would otherwise be a
+    generic "New Group" -- explicit product requirement: the name must
+    account for the real cluster contents, not read as a placeholder.
+    Truncates past 3 names (`"A, B + N more"`) so a large cluster
+    doesn't produce an unreadable name.
+    """
+    if len(titles) <= 3:
+        if len(titles) == 1:
+            return titles[0]
+        return ", ".join(titles[:-1]) + " & " + titles[-1]
+    remaining = len(titles) - 2
+    return f"{titles[0]}, {titles[1]} + {remaining} more"
+
+
+def suggest_dock_cluster_name(titles: list[str], app_bundle_ids: list[Optional[str]]) -> str:
+    """Dock-cluster naming (a product idea from this session, not
+    SPEC.md) -- deliberately its own function, not a reuse of
+    `suggest_cluster_name`, because apps need a genuinely different
+    dominant signal (category, not domain) and a genuinely different
+    fallback (the real app names, not a generic placeholder like "New
+    Group" -- explicitly rejected per product feedback: a cluster name
+    must account for what's actually inside it, in every case, not just
+    when a heuristic happens to find a shared domain or word).
+    """
+    categories = [c for c in (_category_for_app_bundle_id(b) for b in app_bundle_ids) if c]
+    if categories:
+        top_category, count = Counter(categories).most_common(1)[0]
+        if count / len(app_bundle_ids) > DOMINANT_CATEGORY_RATIO:
+            return top_category
+    return _join_app_names(titles)
+
 
 def _clean_domain_name(domain: str) -> str:
     parts = domain.split(".")
@@ -309,14 +406,17 @@ def cluster_apps(
     automatically-computed cluster without consent, same Tier 0
     reasoning applied everywhere else in this engine.
 
-    **Naming reuses `suggest_cluster_name` as-is, domains always `None`**
-    -- and will frequently fall back to "New Group" for apps, since the
-    word-overlap heuristic needs titles to share a significant word,
-    which distinct app names rarely do. An honest, known limitation
-    (same spirit as the domain heuristic's multi-part-TLD gap), not a
-    new problem invented by reusing this function -- revisit if naming
-    quality for dock clusters specifically turns out to matter before a
-    real naming mechanism exists.
+    **Naming is `suggest_dock_cluster_name`, not a reuse of
+    `suggest_cluster_name`** -- explicit product requirement: a cluster
+    name must accurately account for what's actually inside it, always,
+    not fall back to a generic placeholder like "New Group" the way tab
+    clustering's word-overlap heuristic effectively would for apps
+    (distinct app names essentially never share a significant word).
+    Dominant category wins if one clearly does (`_APP_CATEGORIES`, a
+    curated, intentionally incomplete map of well-known apps); otherwise
+    the cluster is named after its actual members
+    (`_join_app_names`) -- always accurate, since it isn't inferring
+    anything.
 
     Returns proposed clusters as `[{"target_ids": [...],
     "suggested_name": ...}, ...]` -- a pure read, same as
@@ -328,7 +428,7 @@ def cluster_apps(
     never a saved one). Revisit once that UI is real.
     """
     rows = conn.execute(
-        "SELECT id, title FROM targets WHERE profile_id = ? AND kind = 'app' AND dock_manually_positioned = 0",
+        "SELECT id, title, app_bundle_id FROM targets WHERE profile_id = ? AND kind = 'app' AND dock_manually_positioned = 0",
         (profile_id,),
     ).fetchall()
     app_ids = {row[0] for row in rows}
@@ -336,6 +436,7 @@ def cluster_apps(
         return []
 
     id_to_title = {row[0]: row[1] for row in rows}
+    id_to_bundle_id = {row[0]: row[2] for row in rows}
 
     edge_rows = conn.execute(
         "SELECT a_id, b_id, weight, last_reinforced FROM edges WHERE profile_id = ?", (profile_id,)
@@ -369,9 +470,11 @@ def cluster_apps(
 
     proposals = []
     for component in components:
-        titles = [id_to_title[tid] for tid in component]
+        ordered_ids = sorted(component)
+        titles = [id_to_title[tid] for tid in ordered_ids]
+        bundle_ids = [id_to_bundle_id[tid] for tid in ordered_ids]
         proposals.append(
-            {"target_ids": sorted(component), "suggested_name": suggest_cluster_name(titles, [None] * len(titles))}
+            {"target_ids": ordered_ids, "suggested_name": suggest_dock_cluster_name(titles, bundle_ids)}
         )
     return proposals
 

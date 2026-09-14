@@ -1495,12 +1495,29 @@ starting value as the tab-clustering ones but independently tunable,
 same reasoning as `CONTEXT_SPLIT_EDGE_WEIGHT` being its own constant).
 `dock_manually_positioned = 1` apps are excluded, mirroring pinned-tab
 exclusion — an app the user has manually fixed in the dock shouldn't be
-swept into a computed cluster without consent. Naming reuses
-`suggest_cluster_name` as-is (domains always `None`) and will
-frequently fall back to "New Group" for apps, an honest, known
-limitation rather than a new naming mechanism invented for this one
-case. Wired as a new bridge message, `request_dock_clusters` → `{"type":
-"dock_clusters", "clusters": [...]}`.
+swept into a computed cluster without consent. Wired as a new bridge
+message, `request_dock_clusters` → `{"type": "dock_clusters",
+"clusters": [...]}`.
+
+**Naming was retuned immediately after, from explicit product
+feedback: a "New Group" fallback (what reusing `suggest_cluster_name`
+as-is would produce for most real app clusters, since distinct app
+names essentially never share a significant word) was explicitly
+rejected — a cluster's name must accurately account for what's actually
+inside it, always, not read as a placeholder.** `suggest_dock_cluster_name`
+is its own function, not a reuse: a dominant category wins if one
+clearly does (`_APP_CATEGORIES`, a curated, deliberately incomplete map
+of well-known apps to a category like "Communication"/"Development"/
+"Design" — same "starting point, extend as needed" spirit as
+`app_sensor.rs`'s `BROWSER_EXE_NAMES`, matched the same way on both
+macOS bundle ids and Windows exe-file-name suffixes as
+`resource_cost.is_browser_app_bundle_id` already does for browsers);
+otherwise the cluster is named after its actual members
+(`_join_app_names` — `"Slack & Zoom"`, or `"Slack, Zoom + 2 more"` past
+three apps) — always accurate by construction, since it isn't inferring
+anything, just describing real contents. A miss in `_APP_CATEGORIES`
+(an app it doesn't recognize) is silent and harmless: it just falls
+through to the name-join fallback, never a wrong category or a crash.
 
 **Deliberately does not persist anything — a pure read, same as
 `cluster_ungrouped_targets` before `apply_clusters`.** There's no
@@ -1514,7 +1531,8 @@ with no native code); Saarang's and Mukil's new hover-detection
 feasibility spikes (see their task lists above) are about the *other*
 idea from this session (a hover popup anchored to real Chrome tabs/OS
 dock icons) and are independent of this — dock clustering doesn't need
-either spike to land. 7 new tests (249 total, all passing).
+either spike to land. 15 new tests across both passes (256 total, all
+passing).
 
 ### Full review pass (2026-09-13) — five real bugs found and fixed
 

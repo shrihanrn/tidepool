@@ -18,6 +18,7 @@ from tidepool_engine.clustering import (
     cluster_apps,
     cluster_ungrouped_targets,
     suggest_cluster_name,
+    suggest_dock_cluster_name,
 )
 from tidepool_engine.db import TargetInput, migrate, upsert_target
 from tidepool_engine.graph import reinforce_edge
@@ -59,6 +60,51 @@ def test_falls_back_to_generic_name_when_nothing_shared():
 def test_subdomain_prefix_is_stripped_in_domain_naming():
     name = suggest_cluster_name(titles=["A", "B"], domains=["docs.google.com", "docs.google.com"])
     assert name == "Google"
+
+
+# --- suggest_dock_cluster_name (dock clustering's naming, a product idea ---
+# from this session -- must always describe real cluster contents, never
+# fall back to a generic placeholder) ----------------------------------------
+
+
+def test_dominant_category_wins_dock_naming():
+    name = suggest_dock_cluster_name(
+        titles=["Slack", "Zoom", "Notion"],
+        app_bundle_ids=["com.tinyspeck.slackmacgap", "us.zoom.xos", "notion.id"],
+    )
+    assert name == "Communication"
+
+
+def test_a_tied_category_split_is_not_dominant():
+    """Strictly more than half, same rule as dominant-domain naming --
+    a 50/50 split between two categories must not falsely claim either
+    one as dominant."""
+    name = suggest_dock_cluster_name(
+        titles=["Slack", "Figma"],
+        app_bundle_ids=["com.tinyspeck.slackmacgap", "com.figma.Desktop"],
+    )
+    assert name not in ("Communication", "Design")
+
+
+def test_windows_exe_names_are_recognized_for_dock_categories():
+    name = suggest_dock_cluster_name(titles=["Slack", "Zoom"], app_bundle_ids=[r"C:\...\slack.exe", r"C:\...\zoom.exe"])
+    assert name == "Communication"
+
+
+def test_unrecognized_apps_fall_back_to_their_real_names():
+    name = suggest_dock_cluster_name(titles=["Widget Manager", "Gadget Tracker"], app_bundle_ids=[None, None])
+    assert name == "Widget Manager & Gadget Tracker"
+
+
+def test_dock_naming_fallback_truncates_large_clusters():
+    name = suggest_dock_cluster_name(
+        titles=["App A", "App B", "App C", "App D"], app_bundle_ids=[None, None, None, None]
+    )
+    assert name == "App A, App B + 2 more"
+
+
+def test_dock_naming_fallback_handles_a_single_app():
+    assert suggest_dock_cluster_name(titles=["Slack"], app_bundle_ids=[None]) == "Slack"
 
 
 # --- clustering ------------------------------------------------------------
@@ -355,16 +401,29 @@ def test_decayed_edge_weight_is_used_for_dock_clustering_too(conn):
     assert cluster_apps(conn, "test-profile", now_ms=seventeen_years_ms) == []
 
 
-def test_naming_falls_back_to_generic_for_dissimilar_app_titles(conn):
-    """Honest, expected limitation: suggest_cluster_name's word-overlap
-    heuristic needs shared significant words, which distinct app names
-    (unlike tab titles about the same topic) essentially never have."""
-    a = _app(conn, "com.example.a", title="Slack")
-    b = _app(conn, "com.example.b", title="Zoom")
+def test_dock_cluster_name_reflects_a_dominant_category(conn):
+    """Explicit product requirement: the name must accurately account
+    for what's inside -- both known-communication apps get named after
+    their shared category, not a generic placeholder."""
+    a = _app(conn, "com.tinyspeck.slackmacgap", title="Slack")
+    b = _app(conn, "us.zoom.xos", title="Zoom")
     reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
 
     [proposal] = cluster_apps(conn, "test-profile", now_ms=1000)
-    assert proposal["suggested_name"] == "New Group"
+    assert proposal["suggested_name"] == "Communication"
+
+
+def test_dock_cluster_name_falls_back_to_real_app_names_not_a_placeholder(conn):
+    """No recognized category for either app -- the name must still
+    accurately describe the cluster's real contents, never a generic
+    placeholder like "New Group"."""
+    a = _app(conn, "com.example.unknown-a", title="Widget Manager")
+    b = _app(conn, "com.example.unknown-b", title="Gadget Tracker")
+    reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=DOCK_CLUSTER_EDGE_WEIGHT + 1.0)
+
+    [proposal] = cluster_apps(conn, "test-profile", now_ms=1000)
+    assert proposal["suggested_name"] in ("Widget Manager & Gadget Tracker", "Gadget Tracker & Widget Manager")
+    assert proposal["suggested_name"] != "New Group"
 
 
 def test_bridge_request_dock_clusters(conn):
