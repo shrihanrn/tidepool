@@ -1831,18 +1831,39 @@ sensitive data type this product would ever touch.
   programmatic tab switches, not just after a user gesture on the
   extension icon. Flagged plainly, not slipped in quietly, since this
   is the real cost of the local-model choice Shrihan made explicitly.
-- **Never run against real Chrome** — same standing blocker this file
-  already documents for all of Lane 2's extension-side work
-  (`--load-extension` doesn't work on this machine's Chrome 153.x, and
-  there's no way to click "Load Unpacked" without a human). Verified:
-  `node --check` (syntax only), the full engine test suite (282
-  passed), and the real `fastembed` model end-to-end outside the test
-  suite (a throwaway script, not part of the repo) — confirmed it
-  actually loads, returns 384-dim vectors, and separates the
-  skillets/carbon-steel example correctly. Not verified: `executeScript`
-  actually extracting real page text from a real tab, or the whole
-  pipeline (extraction → bridge → staging → periodic embed → cluster)
-  running end-to-end against a live browser session.
+- **Now verified live end-to-end, against Shrihan's own real, everyday
+  Chrome session — the blocker documented elsewhere in this file
+  (`--load-extension` failing on Chrome 153.x) is specific to Mukil's
+  machine, not universal.** Shrihan's machine (Chrome 152.0.7977.83)
+  already had the extension loaded and the pipeline running live from
+  before this session — the founder's own long-running engine process
+  (up since the previous day, real browsing data already in it) was
+  found still active mid-session. Verification: rebuilt
+  `tidepool-native-host`, restarted the engine to pick up this
+  session's code (self-healing — the native host and extension
+  reconnect automatically, confirmed live), Shrihan reloaded the
+  extension in `chrome://extensions` to pick up the new
+  `scripting`/`host_permissions` grant, then switched a few real tabs.
+  Confirmed at every stage against the live database, not just tests:
+  `extractPageText` pulled real page text from real tabs (a
+  `github.com` CLAUDE.md view, a YouTube video, a Google search, a
+  GitHub OAuth redirect page — each correctly truncated at
+  `MAX_PAGE_TEXT_CHARS`), staged it in `pending_embedding_text`, and
+  (via a manual trigger of `embeddings.process_pending` against the
+  real model, rather than waiting out the 5-minute loop) produced real
+  384-dim embeddings, correctly cleared from the pending table after.
+  Real cosine similarities looked sane on inspection — the two
+  GitHub-related tabs (a repo file view, a GitHub OAuth page) scored
+  highest of the six real pairs (0.57), just under
+  `EMBEDDING_SIMILARITY_MIN_COSINE` — and `cluster_ungrouped_targets`
+  ran clean against the real accumulated data with no errors. One
+  honest gap left: this verified the pipeline mechanically works, not
+  that its output is *good* — the real clustering run mostly surfaced
+  a same-domain YouTube cluster (dozens of tabs), which is the existing
+  domain-matching signal doing its job on genuinely YouTube-heavy real
+  history, not evidence the new embedding signal is tuned well; that
+  needs real usage over time to judge, same as every other threshold in
+  this engine.
 - **Known, stated limitation, not solved here**: swapping the
   embedding model later would silently mix incompatible-dimension
   vectors between old and new `target_embeddings` rows, since
