@@ -1922,6 +1922,88 @@ span with no gaps — exactly the fix working (before it, this same
 scenario would have logged zero events for the entire span, since every
 150ms reset would restart the clock before it ever reached 750ms).
 
+**Real per-app resource sampling (SPEC.md §8.1).** The engine side
+(`engine/tidepool_engine/resource_cost.py`) was already done and tested;
+this is the Windows sensor's side of the contract — every
+`RESOURCE_SAMPLE_INTERVAL_MS` (3 minutes, comfortably under
+`resource_cost.py`'s `SAMPLE_STALENESS_MS` 15-minute tolerance), a second
+windowless timer (`resource_sample_timer_proc`, its own distinct timer
+id, separate from the 1s idle-poll timer) samples memory and CPU% for
+*only* the currently-focused app and sends one `resource_sample` message
+`{"type": "resource_sample", "target_id", "ts", "memory_bytes",
+"cpu_percent"}`. Deliberately scoped to just the current focus, not every
+app ever seen this session: sampling needs a live pid, and the only pid
+this sensor ever has on hand is whatever's currently (or was most
+recently) foreground — there's no process enumeration here, matching the
+explicit intent that this sensor never needs to look past what its own
+focus-tracking already knows about.
+
+Two new pieces of state make this possible:
+- `target_ids: HashMap<String, String>`, mapping an app identity to the
+  engine's own target id — the same idea as `background.js`'s
+  `tabTargetIds` map for tabs. `send_event` didn't previously look at its
+  own response at all (every prior call site only checked for `Err`);
+  it now reads `target_id` out of every ack (`focus` and `idle` alike)
+  and keeps this map current. `resource_sample_timer_proc` looks a
+  target up here before sampling — if a fresh app hasn't had its first
+  ack yet, that tick is skipped rather than sent without a target
+  reference. **`target_id` is a string (`targets.id` is `TEXT PRIMARY KEY`
+  in the schema, not an integer)** — the first implementation assumed
+  `i64` and parsed every ack with `as_i64()`, which silently returned
+  `None` every time since the field is actually a JSON string. This
+  produced no errors anywhere (a bad parse just looks like "no target_id
+  in the response yet"), so it went unnoticed until live testing showed
+  `target_ids` stayed permanently empty (`known: []`) no matter how many
+  real focus/idle events had already succeeded. Caught by temporarily
+  adding diagnostic logging at each of `resource_sample_timer_proc`'s
+  early-exit points rather than continuing to guess from the outside.
+- `prev_cpu_sample: HashMap<u32, (u64, u64, i64)>` (pid → kernel/user CPU
+  time in 100ns units, wall-clock ms), since `GetProcessTimes` only ever
+  reports cumulative time since process start — an actual CPU% needs two
+  readings and the wall-clock gap between them, so the first sample for
+  any given pid reports memory only (no `cpu_percent` yet) and the
+  second one onward reports both.
+
+Win32 specifics: `GetProcessMemoryInfo`'s `WorkingSetSize` for memory
+(matching what Task Manager shows as an app's "Memory", not a
+commit/page-file figure) needs `OpenProcess` with `PROCESS_VM_READ`
+added to the usual `PROCESS_QUERY_LIMITED_INFORMATION` — the only place
+in this file that needs more than query-only access. CPU% is normalized
+by `GetSystemInfo`'s `dwNumberOfProcessors` to a 0-100 range representing
+share of *total* system capacity (modern Task Manager's convention), not
+0-100 per core. Per the original task brief, no attempt is made at a
+battery/energy number — Windows' real per-process energy estimate goes
+through niche, undocumented-adjacent ETW power-estimation APIs, a
+meaningfully bigger and separate task, not in scope here.
+
+**A real, structural gap surfaced during verification, still open.** A
+target's id is only ever learned from a *completed* dwell's ack — so an
+app that stays continuously focused with no switch/idle/lock in between
+never gets its `target_id` learned, and can never be resource-sampled no
+matter how long it stays focused (a genuinely common case: leaving
+Chrome focused for a long stretch is exactly when you'd most want memory
+data on it). Not fixed here — the clean fix likely needs something
+engine-side (e.g. a lightweight "resolve this target" message that
+doesn't record activity), which wasn't attempted given the engine side
+of this contract is meant to be frozen/tested territory for this task.
+Worth raising with whoever owns the engine side.
+
+Verified live end-to-end (temporarily dropping `RESOURCE_SAMPLE_INTERVAL_MS`
+to 20s during testing, restored to 3 minutes afterward): real samples
+landed for VS Code with sensible values — memory climbing naturally
+(38.4MB → 38.9MB → 39.4MB across three ticks) and CPU% computing
+correctly from the second sample onward (0.11%, then 0.04%), with the
+first sample correctly reporting memory only.
+
+`AppIdentity` gained a `pid` field to carry the resolved real process
+(for a UWP app, the hosted app's pid from `resolve_hosted_pid`, never the
+shared frame host's) through to the sampling timer. This required
+switching `AppIdentity` from `#[derive(PartialEq)]` to a manual impl that
+deliberately excludes `pid` from equality — `pid` is bookkeeping for
+resource sampling, not part of what makes an app a *different* app for
+flush-on-switch purposes, and including it would have made a bare pid
+change (same identity, same title) spuriously register as a switch.
+
 ## The macOS app sensor
 
 `app/src-tauri/src/app_sensor_macos.rs` (macOS-only,

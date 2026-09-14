@@ -29,19 +29,22 @@
 //! a separate sensor using a different OS API, not built here).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, FILETIME, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
-use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::SystemInformation::{GetSystemInfo, GetTickCount, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -109,6 +112,15 @@ const HOSTED_CHILD_RETRY_INTERVAL_MS: u64 = 50;
 // there's real data to tune against.
 const MIN_TITLE_CHANGE_INTERVAL_MS: i64 = MIN_FOCUS_DURATION_MS;
 
+// How often to sample memory/CPU for the currently-focused app (SPEC.md
+// §8.1). The engine tolerates samples up to 15 minutes old
+// (resource_cost.py's SAMPLE_STALENESS_MS) before treating a target as
+// having no current data, so this has generous slack -- 3 minutes is a
+// starting guess that keeps data reasonably fresh without sampling (and
+// opening a process handle) constantly. Verified live at a temporarily
+// shortened 20s interval (see CLAUDE.md), then restored to this value.
+const RESOURCE_SAMPLE_INTERVAL_MS: u32 = 3 * 60 * 1000;
+
 struct EngineClient {
     reader: BufReader<TcpStream>,
     write_stream: TcpStream,
@@ -139,7 +151,7 @@ impl EngineClient {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct AppIdentity {
     // Windows has no real "bundle ID" the way macOS does -- the engine's
     // `app_bundle_id` field is really just a natural-key string per
@@ -151,7 +163,24 @@ struct AppIdentity {
     // paths don't work for this class of app.
     identity: String,
     title: String,
+    // The real, currently-live process to query for resource sampling
+    // (SPEC.md §8.1) -- for a UWP app this is the resolved hosted app's
+    // pid (`resolve_hosted_pid`), never the shared frame host's, since
+    // that's the process whose memory/CPU actually means something.
+    pid: u32,
 }
+
+// Deliberately excludes `pid` -- this is used to decide "is the
+// foreground app actually different" for flush-on-switch purposes, and
+// `pid` is an implementation detail for resource sampling, not part of
+// what makes an app a different app. A pid change alone (same identity,
+// same title) shouldn't register as a switch.
+impl PartialEq for AppIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.title == other.title
+    }
+}
+impl Eq for AppIdentity {}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -264,6 +293,59 @@ fn app_user_model_id(pid: u32) -> Option<String> {
     }
 }
 
+/// A process's current working-set size in bytes (SPEC.md §8.1's
+/// `memory_bytes`) -- `WorkingSetSize` rather than a page-file/commit
+/// figure, matching what Task Manager shows as an app's "Memory" usage.
+/// None if the process can't be opened (e.g. it exited, or it's a
+/// protected process this user account can't read) -- resource sampling
+/// just omits the field rather than guessing.
+fn process_memory_bytes(pid: u32) -> Option<u64> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        let ok = GetProcessMemoryInfo(process, &mut counters, counters.cb);
+        let _ = CloseHandle(process);
+        ok.ok()?;
+        Some(counters.WorkingSetSize as u64)
+    }
+}
+
+/// A process's cumulative kernel + user CPU time, each in 100-nanosecond
+/// units (`GetProcessTimes`'s native unit -- matches `FILETIME`). This is
+/// time accumulated since the process started, not a rate; computing an
+/// actual CPU% needs two readings and the wall-clock gap between them,
+/// done by `resource_sample_timer_proc` via `state.prev_cpu_sample`. None
+/// if the process can't be opened, same reasoning as
+/// `process_memory_bytes`.
+fn process_cpu_time_100ns(pid: u32) -> Option<(u64, u64)> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        ok.ok()?;
+        let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+        Some((to_u64(kernel), to_u64(user)))
+    }
+}
+
+/// The number of logical processors on this machine, for normalizing a
+/// CPU-time delta into a 0-100 percentage of *total* system capacity
+/// (matching modern Task Manager's convention) rather than 0-100 per
+/// core. Queried fresh each time rather than cached -- `GetSystemInfo`
+/// is cheap, and processor count changing at runtime (hot-plug CPUs) is
+/// not a case worth optimizing for over correctness.
+fn processor_count() -> u32 {
+    unsafe {
+        let mut info = SYSTEM_INFO::default();
+        GetSystemInfo(&mut info);
+        info.dwNumberOfProcessors.max(1)
+    }
+}
+
 /// `EnumChildWindows` callback state for `resolve_hosted_pid`: the frame
 /// host's own pid (to recognize and skip), and whatever different pid
 /// we find among its children.
@@ -359,7 +441,7 @@ fn foreground_app() -> Option<AppIdentity> {
 
     let title = window_title(hwnd).unwrap_or_else(|| identity.clone());
 
-    Some(AppIdentity { identity, title })
+    Some(AppIdentity { identity, title, pid: effective_pid })
 }
 
 /// Sends one event, (re)connecting to the engine first if needed. Per
@@ -367,11 +449,19 @@ fn foreground_app() -> Option<AppIdentity> {
 /// expected state (the app may have just started, or the engine hasn't
 /// come up yet) -- drop the event rather than buffering it; the next
 /// poll tick will simply try again.
-fn send_event(client: &mut Option<EngineClient>, kind: &str, app: &AppIdentity, ts: i64, duration_ms: Option<i64>) {
-    if client.is_none() {
-        *client = EngineClient::connect().ok();
+///
+/// Also learns `app`'s engine-side `target_id` from the ack, into
+/// `state.target_ids` -- every ack (for `focus` and `idle` alike) always
+/// resolves one, since this always sends a full `target` descriptor
+/// rather than a bare `target_id` (`bridge.py`'s `_resolve_target` is
+/// idempotent, so re-resolving on every event costs nothing but a
+/// redundant upsert). Resource sampling (SPEC.md §8.1) needs this map,
+/// since a `resource_sample` message references a target by id alone.
+fn send_event(state: &mut SensorState, kind: &str, app: &AppIdentity, ts: i64, duration_ms: Option<i64>) {
+    if state.client.is_none() {
+        state.client = EngineClient::connect().ok();
     }
-    let Some(c) = client.as_mut() else {
+    let Some(c) = state.client.as_mut() else {
         return;
     };
 
@@ -389,9 +479,47 @@ fn send_event(client: &mut Option<EngineClient>, kind: &str, app: &AppIdentity, 
         event["duration_ms"] = serde_json::json!(d);
     }
 
-    if let Err(e) = c.send(&event) {
-        eprintln!("tidepool: app sensor failed to send {kind} event: {e}");
-        *client = None; // force a fresh connection attempt next time
+    match c.send(&event) {
+        Ok(response) => {
+            if let Some(target_id) = response.get("target_id").and_then(serde_json::Value::as_str) {
+                state.target_ids.insert(app.identity.clone(), target_id.to_string());
+            }
+        }
+        Err(e) => {
+            eprintln!("tidepool: app sensor failed to send {kind} event: {e}");
+            state.client = None; // force a fresh connection attempt next time
+        }
+    }
+}
+
+/// Sends one `resource_sample` message (SPEC.md §8.1) -- same
+/// (re)connect-on-demand handling as `send_event`, but no target-id
+/// learning to do here: this is only ever called with a `target_id`
+/// already in hand (`resource_sample_timer_proc` looks it up in
+/// `state.target_ids` before calling this at all).
+fn send_resource_sample(state: &mut SensorState, target_id: &str, ts: i64, memory_bytes: Option<u64>, cpu_percent: Option<f64>) {
+    if state.client.is_none() {
+        state.client = EngineClient::connect().ok();
+    }
+    let Some(c) = state.client.as_mut() else {
+        return;
+    };
+
+    let mut sample = serde_json::json!({
+        "type": "resource_sample",
+        "target_id": target_id,
+        "ts": ts,
+    });
+    if let Some(m) = memory_bytes {
+        sample["memory_bytes"] = serde_json::json!(m);
+    }
+    if let Some(c) = cpu_percent {
+        sample["cpu_percent"] = serde_json::json!(c);
+    }
+
+    if let Err(e) = c.send(&sample) {
+        eprintln!("tidepool: app sensor failed to send resource_sample: {e}");
+        state.client = None;
     }
 }
 
@@ -418,6 +546,19 @@ struct SensorState {
     // `handle_title_change`/`MIN_TITLE_CHANGE_INTERVAL_MS`). None means
     // no title-triggered switch has happened yet this session.
     last_title_change_at: Option<i64>,
+    // The engine's own id for each app identity this sensor has ever
+    // reported, learned from the `target_id` every event ack carries
+    // (see `send_event`) -- the same idea as `background.js`'s
+    // `tabTargetIds` map for tabs. Resource samples (SPEC.md §8.1) need
+    // this, since a `resource_sample` message references a target by id
+    // alone, not a full target descriptor.
+    target_ids: HashMap<String, String>,
+    // The kernel/user CPU time (100ns units, from `GetProcessTimes`) and
+    // wall-clock time of the *previous* resource-sampling tick for a
+    // given pid, so `resource_sample_timer_proc` can compute a CPU%
+    // delta -- a single point-in-time `GetProcessTimes` reading is only
+    // cumulative time since process start, not a rate.
+    prev_cpu_sample: HashMap<u32, (u64, u64, i64)>,
 }
 
 thread_local! {
@@ -428,6 +569,8 @@ thread_local! {
         idle: false,
         locked_or_suspended: false,
         last_title_change_at: None,
+        target_ids: HashMap::new(),
+        prev_cpu_sample: HashMap::new(),
     });
 }
 
@@ -440,7 +583,7 @@ fn flush_and_switch(state: &mut SensorState, new_app: Option<AppIdentity>, now: 
     if let (Some(old_app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
         let duration = now - started;
         if duration >= MIN_FOCUS_DURATION_MS {
-            send_event(&mut state.client, "focus", &old_app, started, Some(duration));
+            send_event(state, "focus", &old_app, started, Some(duration));
         }
     }
     state.current_app = new_app;
@@ -458,9 +601,9 @@ fn flush_to_idle(state: &mut SensorState, boundary_ts: i64) {
     if let (Some(app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
         let duration = boundary_ts - started;
         if duration >= MIN_FOCUS_DURATION_MS {
-            send_event(&mut state.client, "focus", &app, started, Some(duration));
+            send_event(state, "focus", &app, started, Some(duration));
         }
-        send_event(&mut state.client, "idle", &app, boundary_ts, None);
+        send_event(state, "idle", &app, boundary_ts, None);
     }
     state.idle = true;
     state.focus_started_at = None;
@@ -564,7 +707,7 @@ fn handle_title_change(state: &mut SensorState, hwnd: HWND, idobject: i32, idchi
     }
     state.last_title_change_at = Some(now);
 
-    let new_app = AppIdentity { identity: current.identity.clone(), title: new_title };
+    let new_app = AppIdentity { identity: current.identity.clone(), title: new_title, pid: current.pid };
     flush_and_switch(state, Some(new_app), now);
 }
 
@@ -640,6 +783,61 @@ unsafe extern "system" fn timer_proc(_hwnd: HWND, _msg: u32, _id_event: usize, _
             // to reality.
             resume_from_idle(&mut state, now);
         }
+    });
+}
+
+/// Windowless-timer callback, fired every `RESOURCE_SAMPLE_INTERVAL_MS`
+/// (see `spawn()`) to sample memory/CPU for the currently-focused app
+/// (SPEC.md §8.1). Deliberately scoped to just the current focus, not
+/// every app this sensor has ever seen: sampling needs a live pid, and
+/// the only pid this sensor ever has on hand is whatever's currently (or
+/// was most recently) in the foreground -- there's no need to (and this
+/// deliberately does not) enumerate every process on the system.
+unsafe extern "system" fn resource_sample_timer_proc(_hwnd: HWND, _msg: u32, _id_event: usize, _dwtime: u32) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+
+        // Nothing meaningful to sample while nobody's actually attending
+        // to anything (idle, locked, or asleep) -- same guard win_event_proc
+        // uses for churn, applied here for the same reason.
+        if state.idle {
+            return;
+        }
+        let Some(app) = state.current_app.clone() else {
+            return;
+        };
+        // Can't reference a target by id without having learned one --
+        // this fills in on the very next real focus event's ack if it's
+        // still missing (e.g. the engine wasn't reachable yet when this
+        // app was first focused).
+        let Some(target_id) = state.target_ids.get(&app.identity).cloned() else {
+            return;
+        };
+
+        let memory_bytes = process_memory_bytes(app.pid);
+
+        let now = now_ms();
+        let cpu_percent = process_cpu_time_100ns(app.pid).and_then(|(kernel, user)| {
+            let prev = state.prev_cpu_sample.insert(app.pid, (kernel, user, now));
+            let (prev_kernel, prev_user, prev_ts) = prev?;
+            let wall_delta_ms = now - prev_ts;
+            if wall_delta_ms <= 0 {
+                return None;
+            }
+            // GetProcessTimes is 100ns units; wall_delta_ms -> the same
+            // units is *10_000. Dividing by processor_count() normalizes
+            // to "% of total system capacity" (0-100 max), matching
+            // modern Task Manager rather than the older "0-100 per core"
+            // convention.
+            let cpu_delta_100ns = (kernel.saturating_sub(prev_kernel) + user.saturating_sub(prev_user)) as f64;
+            let wall_delta_100ns = wall_delta_ms as f64 * 10_000.0;
+            Some(100.0 * cpu_delta_100ns / wall_delta_100ns / processor_count() as f64)
+        });
+
+        if memory_bytes.is_none() && cpu_percent.is_none() {
+            return; // resource_sample needs at least one of the two fields
+        }
+        send_resource_sample(&mut state, &target_id, now, memory_bytes, cpu_percent);
     });
 }
 
@@ -799,6 +997,15 @@ pub fn spawn() {
         // routing through a window procedure that doesn't exist here.
         unsafe {
             SetTimer(None, 1, IDLE_POLL_INTERVAL_MS, Some(timer_proc));
+        }
+
+        // A second, separate windowless timer (distinct id) for resource
+        // sampling (SPEC.md §8.1) -- deliberately its own timer rather
+        // than piggybacking on the idle-poll one above, since the two
+        // run on very different cadences (1s vs. minutes) for unrelated
+        // reasons.
+        unsafe {
+            SetTimer(None, 2, RESOURCE_SAMPLE_INTERVAL_MS, Some(resource_sample_timer_proc));
         }
 
         let mut msg = MSG::default();
