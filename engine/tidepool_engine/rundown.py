@@ -19,19 +19,28 @@ scope for wiring the rundown message itself, so this reports live,
 re-derived recommendations rather than history. Revisit if an
 organize-run log ever gets built.
 
-**`resource_cost` is always `[]`, not a placeholder to fill in later
-without noticing.** SPEC.md §8.1 requires real OS-level numbers
-(memory/CPU/battery) -- "a browser extension cannot produce this
-sentence" -- and is explicit that faking a number here is worse than
-omitting it ("do not fake per-tab memory precision"). Nothing in the
-current bridge-2 protocol carries live resource data (app-side sensors
-send historical focus/idle dwell events, not point-in-time process
-stats), so there is nothing honest to report yet.
+**`resource_cost` is `resource_cost.all_current_resource_costs`** --
+real per-app memory/CPU numbers, when a fresh-enough sample exists (see
+`resource_cost.py`'s module docstring for `SAMPLE_STALENESS_MS` and why
+a stale reading is reported as absent rather than shown as live). **In
+practice this still returns `[]` today**, honestly: the bridge-2
+message contract for a sensor to *send* a sample (`resource_sample`) is
+built and tested, but neither `app_sensor.rs` nor `app_sensor_macos.rs`
+calls any OS process-info API yet to actually produce one -- SPEC.md
+§8.1's "a browser extension cannot produce this sentence" framing is
+exactly right, and now there's a concrete message shape for whichever
+sensor track picks this up to send. Per-tab entries are deliberately
+never included here, same "do not fake per-tab memory precision"
+requirement as always -- see `resource_cost.py` for the tab-attribution
+gap this doesn't attempt to solve.
 
 **`quit_candidates` (SPEC.md §9.1)** is `maintenance.find_quit_candidates`
--- idle, allowlisted apps. Read-only, same as everything else here; in
-practice this returns `[]` until the allowlist picker (UI, not built)
-lets a user actually mark an app quittable.
+-- idle, allowlisted apps, each carrying its own `resource_cost` entry
+and sorted so idle+expensive outranks idle+free (SPEC.md §8.1's own
+sort-order requirement), same honest "usually `None` until a sensor
+sends real samples" caveat as above. Read-only, same as everything else
+here; in practice this returns `[]` until the allowlist picker (UI, not
+built) lets a user actually mark an app quittable.
 
 **`mode`** (`maintenance.MODE_BASIC` default, or `maintenance.MODE_DEEP_CLEAN`)
 passes straight through to the `dry_run=True` `maintain_groups` call, so
@@ -49,7 +58,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from . import maintenance
+from . import maintenance, resource_cost
 
 
 def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int, mode: str = maintenance.MODE_BASIC) -> dict[str, Any]:
@@ -67,6 +76,6 @@ def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int, mode: 
         "dead_tabs": maintenance_result["dead_weight"],
         "quick_lookup": maintenance_result["quick_lookup"],
         "evictions": maintenance_result["relocations"],
-        "resource_cost": [],
+        "resource_cost": resource_cost.all_current_resource_costs(conn, profile_id, now_ms),
         "quit_candidates": quit_candidates,
     }

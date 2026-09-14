@@ -33,7 +33,7 @@ import sqlite3
 import sys
 from typing import Any, Optional
 
-from . import db, graph, hashing, ledger, maintenance, observations, organize, rules, rundown, scoring, sessions
+from . import db, graph, hashing, ledger, maintenance, observations, organize, resource_cost, rules, rundown, scoring, sessions
 
 # Arbitrary, fixed, chosen once -- native_host.rs has this same number
 # hardcoded independently, since the two sides have no shared code to
@@ -230,6 +230,9 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
 
     if msg_type == "correction":
         return rules.record_correction(conn, profile_id, message)
+
+    if msg_type == "resource_sample":
+        return resource_cost.handle_resource_sample(conn, profile_id, message)
 
     if msg_type == "request_organize":
         mode = message.get("mode", maintenance.MODE_BASIC)

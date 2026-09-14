@@ -199,6 +199,19 @@ def test_rundown_includes_dead_groups_and_dead_tabs(conn):
     assert any(t["target_id"] == a for t in rundown["dead_tabs"])
 
 
+def test_rundown_resource_cost_reflects_a_real_sample(conn):
+    from tidepool_engine.resource_cost import record_sample
+
+    app = upsert_target(conn, "test-profile", TargetInput(kind="app", title="App", app_bundle_id="com.example.app"))
+    record_sample(conn, "test-profile", app, ts=1000, memory_bytes=2_100_000_000, cpu_percent=12.0)
+
+    rundown = build_rundown(conn, "test-profile", now_ms=1000)
+
+    assert len(rundown["resource_cost"]) == 1
+    assert rundown["resource_cost"][0]["target_id"] == app
+    assert rundown["resource_cost"][0]["memory_bytes"] == 2_100_000_000
+
+
 def test_rundown_previews_deep_clean_without_applying_it(conn):
     """mode=MODE_DEEP_CLEAN must preview a Tier 0 relocation the rundown
     would otherwise never report (basic mode never evicts manually_grouped

@@ -111,9 +111,13 @@ Saarang's and Mukil's dock/taskbar execution work below — it's landed,
 so "once that lands" in their task lists below now means "now") — see
 Current status/Next steps for details. What's actually still remaining
 on this track:
-- §8.1 resource cost — genuinely blocked, not just deprioritized:
-  neither sensor sends real process data yet, and that capability isn't
-  in either cofounder's current task list.
+- §8.1 resource cost — the engine's own half (storage, the
+  `resource_sample` message contract, quit-candidate/rundown wiring) is
+  now done; still blocked end-to-end on the sensor side, since neither
+  sensor sends real process data yet and that capability isn't in
+  either cofounder's current task list. See Current status for the
+  concrete message shape a sensor would send against, if either track
+  picks this up.
 - The dead-group/dead-tab weekly digest (SPEC.md §8's separate rundown
   guardrail) — needs its own persistence/batching mechanism, since
   `rundown.py` computes its findings live and never stores them.
@@ -960,7 +964,11 @@ instead (that's `observations`, §8, not started); and `resource_cost`
 is hardcoded to `[]` because SPEC.md §8.1 requires real OS-level
 memory/CPU/battery numbers that only an app-side sensor can produce,
 and nothing in the bridge-2 protocol carries that data yet — SPEC.md
-itself says faking a number here is worse than omitting it.
+itself says faking a number here is worse than omitting it. (Both
+`observations` and a real `resource_sample` message have since shipped
+— see their own "Current status" entries further down; `resource_cost`
+is no longer hardcoded, it's just still usually empty in practice,
+honestly, since no sensor calls it yet.)
 
 **Session detection and persistence (§10) are also done now** —
 `sessions.py`'s `record_session_activity`, wired into `bridge.py`'s
@@ -1290,10 +1298,65 @@ mechanism; this pass only closes the gap for the two types that already
 flow through the `observations` table. 10 new tests (207 total, all
 passing).
 
-**Still not started**: §8.1 (resource cost — blocked on app-side
-sensors sending real process data, same gap as `rundown.py`'s
-`resource_cost`) and the dead-group/dead-tab weekly digest described
-immediately above.
+**§8.1 resource cost's engine-side half is done now — `resource_cost.py`
+(new file), storage/decision logic only, still honestly returning `[]`
+in practice today.** Same pattern as `dock_order`/quit-candidates before
+any sensor executed against them: build the real mechanism and a
+concrete message contract now, so whichever track picks up the sensor
+capability has something to build against, rather than leaving it
+theoretical.
+
+- A new `resource_samples` table (one row per profile/target/timestamp,
+  `memory_bytes`/`cpu_percent`, either nullable) — deliberately not
+  folded into the existing `events` table, since a resource reading is
+  a periodic gauge sample, not a focus/idle/close transition tied to a
+  dwell duration, and doesn't fit `events`' column shape.
+- A new bridge message, `resource_sample` (`{"target_id", "ts",
+  "memory_bytes", "cpu_percent"}`, either numeric field optional but not
+  both), handled by `resource_cost.handle_resource_sample` — the actual
+  contract SPEC.md §8.1 gestures at ("both platforms have APIs for
+  this — implementation detail for `app/`") for a sensor to eventually
+  send real per-process numbers against, mirroring how `dock_order`
+  gave Saarang's/Mukil's execution work a concrete field to consume.
+- `resource_cost_for_target`/`all_current_resource_costs` report a
+  target's most recent sample **only if it's fresh enough**
+  (`SAMPLE_STALENESS_MS`, 15 minutes, a starting guess) — a stale
+  reading from an app that's since quit or gone quiet is reported as
+  "no current data," never shown as if it were live. `kind = 'app'`
+  only, per SPEC.md's explicit "do not fake per-tab memory precision" —
+  tabs get nothing from this module at all.
+- **No battery-specific field exists, and that's deliberate, not an
+  oversight worth revisiting casually.** SPEC.md's own worked example
+  for this section ("idle 4h, 2.1GB, 12% CPU") is memory and CPU only,
+  no battery number — its "battery: relative language only" guidance is
+  about how to *word* a real battery claim once one exists, not license
+  to approximate battery drain from CPU%. Real battery attribution needs
+  OS power APIs (IOKit-style stats on macOS, an equivalent on Windows)
+  neither sensor calls, a distinct and harder capability than reading
+  process memory/CPU — fabricating one from CPU% would be exactly the
+  kind of dishonest precision SPEC.md warns against, just relocated to
+  a different field. Left unbuilt and stated as such, not quietly
+  faked.
+- `maintenance.find_quit_candidates` now attaches each candidate's
+  `resource_cost` and sorts by it — SPEC.md §8.1's own requirement,
+  "resource cost... factors into sort order: idle+expensive outranks
+  idle+free." A candidate with no current sample (the realistic case
+  until a sensor sends one) sorts *after* every candidate with a real
+  number, never before — unknown cost must never look cheaper than a
+  known one. `rundown.py`'s `resource_cost` field now calls
+  `all_current_resource_costs` instead of returning a hardcoded `[]`.
+- **Still genuinely blocked on the sensor side** — this is the engine
+  track's own §8.1 work being done, not §8.1 itself being done. Neither
+  `app_sensor.rs` nor `app_sensor_macos.rs` calls any OS process-info
+  API yet, and that capability isn't in either cofounder's current task
+  list, same honest framing as `dock_order`'s "the decision is ready,
+  the execution isn't" gap before Saarang/Mukil picked it up. 14 new
+  tests (221 total, all passing).
+
+**Still not started**: the dead-group/dead-tab weekly digest described
+above, and real per-process sampling on either sensor (the remaining
+half of §8.1, now that the engine side is done — see immediately
+above).
 
 ### Full review pass (2026-09-13) — five real bugs found and fixed
 
@@ -1416,13 +1479,18 @@ accurate — no edits needed.
 ### Next steps (engine track), in order
 
 `dock_order`/quit-candidate work, the learned-about-you ledger,
-context-split detection, deep clean mode, and per-kind/rate-limited
-notification delivery for the two observation-queue types (previously
-top of this list) are all done — see above.
+context-split detection, deep clean mode, per-kind/rate-limited
+notification delivery for the two observation-queue types, and §8.1
+resource cost's engine-side half (storage + the `resource_sample`
+message contract + quit-candidate/rundown wiring — previously top of
+this list) are all done — see above.
 
-1. **§8.1 resource cost** — genuinely blocked, not just deprioritized:
-   neither sensor sends real memory/CPU data, and that capability isn't
-   in either cofounder's current task list. Parked until that changes.
+1. **§8.1 resource cost, the remaining sensor-side half** — genuinely
+   blocked, not just deprioritized: neither sensor calls any OS
+   process-info API yet, and that capability isn't in either
+   cofounder's current task list. Not an engine-track task once picked
+   up — `resource_cost.py`'s `resource_sample` message contract is
+   ready to receive it. Parked until a sensor track takes it on.
 2. **The dead-group/dead-tab weekly digest** (SPEC.md §8's separate
    rundown guardrail, distinct from the observation-queue notification
    work above) — needs a new persistence + weekly-batching mechanism,

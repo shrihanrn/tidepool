@@ -90,7 +90,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, Optional
 
-from . import db, graph, rules, scoring
+from . import db, graph, resource_cost, rules, scoring
 
 # All starting guesses, consistent with every other constant in the
 # engine -- pick something simple, document it, tune once there's real
@@ -296,6 +296,18 @@ def find_quit_candidates(conn: sqlite3.Connection, profile_id: str, now_ms: int)
     on automatically -- SPEC.md's own hard requirement is that a quit
     is always graceful and always something the client executes on
     request, never silently.
+
+    **Carries `resource_cost` (SPEC.md §8.1) when a fresh sample exists,
+    and sorts by it** -- "resource cost... factors into sort order:
+    idle+expensive outranks idle+free." Every candidate here already
+    passed the idle-time bar above, so memory is what actually
+    differentiates them; a candidate with no current sample (the
+    realistic case until a sensor actually sends one -- see
+    resource_cost.py) sorts after every candidate that has one, not
+    before, since "unknown cost" must never look cheaper than a real
+    number. Ties (including "no data" vs "no data") preserve the
+    original idle-time order, achieved via a stable sort on `last_seen`
+    ascending (longer-idle first) before the cost-based sort is applied.
     """
     rows = conn.execute(
         "SELECT id, last_seen FROM targets WHERE profile_id = ? AND kind = 'app' AND quit_allowed = 1",
@@ -303,10 +315,24 @@ def find_quit_candidates(conn: sqlite3.Connection, profile_id: str, now_ms: int)
     ).fetchall()
 
     candidates = []
-    for target_id, last_seen in rows:
+    for target_id, last_seen in sorted(rows, key=lambda r: r[1]):
         idle_ms = now_ms - last_seen
         if idle_ms >= QUIT_CANDIDATE_MIN_IDLE_MS:
-            candidates.append({"target_id": target_id, "idle_ms": idle_ms})
+            candidates.append(
+                {
+                    "target_id": target_id,
+                    "idle_ms": idle_ms,
+                    "resource_cost": resource_cost.resource_cost_for_target(conn, profile_id, target_id, now_ms),
+                }
+            )
+
+    def _sort_key(candidate: dict[str, Any]) -> tuple[int, int]:
+        cost = candidate["resource_cost"]
+        if cost is None or cost["memory_bytes"] is None:
+            return (0, 0)
+        return (1, cost["memory_bytes"])
+
+    candidates.sort(key=_sort_key, reverse=True)
     return candidates
 
 

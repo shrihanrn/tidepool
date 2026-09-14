@@ -266,6 +266,22 @@ CREATE TABLE IF NOT EXISTS groups (
     last_focused_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_groups_profile ON groups(profile_id);
+
+-- Not in SPEC.md §4.1 verbatim -- see resource_cost.py's module doc
+-- comment. A periodic gauge reading (memory/CPU at a point in time),
+-- structurally different from `events` (a focus/idle/close transition
+-- tied to a dwell duration), so it gets its own table rather than
+-- overloading `events.kind` with a value the schema's own comment
+-- never listed and the column shapes don't fit.
+CREATE TABLE IF NOT EXISTS resource_samples (
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    target_id TEXT NOT NULL REFERENCES targets(id),
+    ts INTEGER NOT NULL,
+    memory_bytes INTEGER,
+    cpu_percent REAL,
+    PRIMARY KEY (profile_id, target_id, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_resource_samples_target ON resource_samples(profile_id, target_id, ts);
 """
 
 

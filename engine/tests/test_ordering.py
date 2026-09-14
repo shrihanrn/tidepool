@@ -262,3 +262,50 @@ def test_allowlisted_but_recently_used_app_is_not_a_quit_candidate(conn):
 
     candidates = find_quit_candidates(conn, "test-profile", now_ms=1000)
     assert candidates == []
+
+
+def test_quit_candidate_with_no_resource_sample_reports_none(conn):
+    """Honest "no data" rather than treating an unsampled app as free --
+    SPEC.md §8.1 requires never fabricating a number."""
+    from tidepool_engine.maintenance import QUIT_CANDIDATE_MIN_IDLE_MS, find_quit_candidates
+
+    allowed = _app(conn, "com.example.allowed", last_seen=0)
+    conn.execute("UPDATE targets SET quit_allowed = 1 WHERE id = ?", (allowed,))
+    now = QUIT_CANDIDATE_MIN_IDLE_MS + 10_000
+
+    [candidate] = find_quit_candidates(conn, "test-profile", now_ms=now)
+    assert candidate["resource_cost"] is None
+
+
+def test_quit_candidates_sort_expensive_before_free(conn):
+    """SPEC.md §8.1: "resource cost... factors into sort order --
+    idle+expensive outranks idle+free." Both apps are equally idle; only
+    memory should decide the order."""
+    from tidepool_engine.maintenance import QUIT_CANDIDATE_MIN_IDLE_MS, find_quit_candidates
+    from tidepool_engine.resource_cost import record_sample
+
+    cheap = _app(conn, "com.example.cheap", last_seen=0)
+    expensive = _app(conn, "com.example.expensive", last_seen=0)
+    conn.execute("UPDATE targets SET quit_allowed = 1 WHERE id IN (?, ?)", (cheap, expensive))
+    now = QUIT_CANDIDATE_MIN_IDLE_MS + 10_000
+    record_sample(conn, "test-profile", cheap, ts=now, memory_bytes=1_000_000, cpu_percent=1.0)
+    record_sample(conn, "test-profile", expensive, ts=now, memory_bytes=2_000_000_000, cpu_percent=40.0)
+
+    candidates = find_quit_candidates(conn, "test-profile", now_ms=now)
+    assert [c["target_id"] for c in candidates] == [expensive, cheap]
+
+
+def test_quit_candidates_with_data_outrank_candidates_without_it(conn):
+    """A candidate with an unknown cost must never sort ahead of one
+    with a real, known cost, regardless of relative idle time."""
+    from tidepool_engine.maintenance import QUIT_CANDIDATE_MIN_IDLE_MS, find_quit_candidates
+    from tidepool_engine.resource_cost import record_sample
+
+    unknown_cost = _app(conn, "com.example.unknown", last_seen=0)
+    known_cost = _app(conn, "com.example.known", last_seen=100)
+    conn.execute("UPDATE targets SET quit_allowed = 1 WHERE id IN (?, ?)", (unknown_cost, known_cost))
+    now = QUIT_CANDIDATE_MIN_IDLE_MS + 10_000
+    record_sample(conn, "test-profile", known_cost, ts=now, memory_bytes=1, cpu_percent=1.0)
+
+    candidates = find_quit_candidates(conn, "test-profile", now_ms=now)
+    assert [c["target_id"] for c in candidates] == [known_cost, unknown_cost]
