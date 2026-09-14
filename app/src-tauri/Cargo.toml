@@ -4,6 +4,14 @@ version = "0.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
+# Without this, `cargo run` / `tauri dev` refuses to start at all once a
+# second [[bin]] target exists (tidepool-native-host, below) -- it can no
+# longer guess which binary you meant and errors out instead of picking
+# one. This restores plain `cargo run`/`npm run tauri dev` to mean "run
+# the actual app"; the relay binary is still reachable explicitly via
+# `cargo run --bin tidepool-native-host` or `cargo build --bin
+# tidepool-native-host` exactly as before.
+default-run = "app"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
