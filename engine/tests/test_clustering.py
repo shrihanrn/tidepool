@@ -21,6 +21,7 @@ from tidepool_engine.clustering import (
     suggest_dock_cluster_name,
 )
 from tidepool_engine.db import TargetInput, migrate, upsert_target
+from tidepool_engine.embeddings import store_embedding
 from tidepool_engine.graph import reinforce_edge
 
 
@@ -304,6 +305,52 @@ def test_weak_content_signal_combines_with_weak_behavioral_signal(conn):
     residual_behavioral = MIN_CLUSTER_EDGE_WEIGHT - TITLE_KEYWORD_CONTENT_WEIGHT + 0.01
     assert residual_behavioral < MIN_CLUSTER_EDGE_WEIGHT, "must be too weak alone, to prove combination is doing the work"
     reinforce_edge(conn, "test-profile", a, b, ts=1000, weight_delta=residual_behavioral)
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert len(proposals) == 1
+    assert set(proposals[0]["target_ids"]) == {a, b}
+
+
+# --- real embedding similarity (SPEC.md §5.1 Tier 2 v1 scope) --------------
+# Embeddings are written directly via embeddings.store_embedding -- these
+# tests never touch the real fastembed model, same offline-safe pattern
+# as test_embeddings.py.
+
+
+def test_similar_embeddings_alone_cluster_two_targets_with_no_other_signal(conn):
+    """The concrete case real embeddings were added for: two tabs that
+    share no domain, no title word, and have never co-occurred, but are
+    semantically related (e.g. "Best cast iron skillets" vs. "How to
+    season carbon steel pans") -- title/domain matching is structurally
+    blind to this; embedding similarity alone should still cluster them.
+    """
+    a = _make_ungrouped(conn, "hash-a", title="Best cast iron skillets", domain="alpha.com")
+    b = _make_ungrouped(conn, "hash-b", title="How to season carbon steel", domain="zephyr.org")
+    store_embedding(conn, "test-profile", a, "hash-a-content", [1.0, 0.0, 0.0])
+    store_embedding(conn, "test-profile", b, "hash-b-content", [0.99, 0.01, 0.0])
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert len(proposals) == 1
+    assert set(proposals[0]["target_ids"]) == {a, b}
+
+
+def test_dissimilar_embeddings_do_not_cluster(conn):
+    a = _make_ungrouped(conn, "hash-a", title="Recipe Collection", domain="alpha.com")
+    b = _make_ungrouped(conn, "hash-b", title="Tax Forms Archive", domain="zephyr.org")
+    store_embedding(conn, "test-profile", a, "hash-a-content", [1.0, 0.0, 0.0])
+    store_embedding(conn, "test-profile", b, "hash-b-content", [0.0, 1.0, 0.0])
+
+    proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
+    assert proposals == []
+
+
+def test_a_target_with_no_embedding_yet_still_falls_back_to_title_domain_signal(conn):
+    """A missing embedding (extraction failed, or the periodic pass
+    hasn't caught up) must not suppress the existing title/domain
+    fallback -- graceful degradation, not an all-or-nothing switch."""
+    a = _make_ungrouped(conn, "hash-a", title="Doc One", domain="example.com")
+    b = _make_ungrouped(conn, "hash-b", title="Doc Two", domain="example.com")
+    # No embeddings stored for either -- same-domain alone must still work.
 
     proposals = cluster_ungrouped_targets(conn, "test-profile", now_ms=1000)
     assert len(proposals) == 1

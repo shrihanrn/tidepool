@@ -282,6 +282,43 @@ CREATE TABLE IF NOT EXISTS resource_samples (
     PRIMARY KEY (profile_id, target_id, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_resource_samples_target ON resource_samples(profile_id, target_id, ts);
+
+-- Not in SPEC.md §4.1 verbatim -- see embeddings.py's module doc comment.
+-- The durable half of real embeddings-based content analysis (SPEC.md
+-- §5.1 Tier 2 v1 scope): one embedding vector per tab target, keyed to
+-- the exact page-text content it was computed from (content_hash) so a
+-- tab whose extracted text hasn't changed since it was last embedded
+-- never needs re-computing -- "cached per URL, pay once" per SPEC.md,
+-- done per-exact-content rather than per-URL. `embedding` is a packed
+-- float32 array (array.array('f', vector).tobytes()); its dimension is
+-- self-describing (len(blob) // 4), not stored separately, since only
+-- one embedding model is ever in play at a time -- see embeddings.py's
+-- module doc comment for the known limitation this implies if the model
+-- is ever swapped.
+CREATE TABLE IF NOT EXISTS target_embeddings (
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    target_id TEXT NOT NULL REFERENCES targets(id),
+    content_hash TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    computed_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, target_id)
+);
+
+-- Not in SPEC.md §4.1 verbatim -- see embeddings.py's module doc comment.
+-- Raw extracted page text, staged here only until the next periodic
+-- embeddings pass computes a vector from it and deletes the row --
+-- never stored durably. This bounded-lifetime staging is deliberate:
+-- page text is materially more sensitive than anything else this schema
+-- stores (a title, a domain), so nothing here should linger longer than
+-- the few minutes it takes the next pass to consume it.
+CREATE TABLE IF NOT EXISTS pending_embedding_text (
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    target_id TEXT NOT NULL REFERENCES targets(id),
+    content_hash TEXT NOT NULL,
+    page_text TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, target_id)
+);
 """
 
 

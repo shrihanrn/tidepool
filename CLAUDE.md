@@ -121,9 +121,10 @@ on this track:
   either cofounder's current task list. See Current status for the
   concrete message shape a sensor would send against, if either track
   picks this up.
-- Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
-  scope, tabled but not deferred — see the correction recorded earlier
-  in this file).
+
+Real embeddings-based content analysis (`SPEC.md` §5.1 Tier 2 v1
+scope) — tabled earlier in this file, not deferred — is now **done**
+too; see Current status.
 
 (Deep clean mode, per-kind/rate-limited notification delivery for the
 two observation-queue types, dock-clustering decision logic and naming,
@@ -326,7 +327,7 @@ becomes a bridge-2 message instead.
 # engine (Python — schema, rollup, bridge-2 socket server)
 cd engine
 python3 -m venv .venv && source .venv/bin/activate    # first time only
-pip install -e ".[dev]"                                # first time only; zero runtime deps, pytest+pytest-asyncio for tests
+pip install -e ".[dev]"                                # first time only; runtime dep: fastembed (local embeddings); pytest+pytest-asyncio for tests
 python -m pytest -v                                    # all tests
 python -m pytest -v tests/test_db.py::test_rollup_is_idempotent_on_repeated_calls   # a single test
 python -m tidepool_engine.main                         # run it standalone (prints its socket path, profile, db path)
@@ -491,11 +492,11 @@ implemented, not this ordering:
    groups (Tier 2/3), group maintenance (§5.4 — eviction, relocation,
    dead-weight), group/dock ordering (§5.6, §9.1), observations (§8.2
    reopen-bookmark, §8.3 context-split), and the basic/deep-clean organize
-   mode split are all **done** — `engine/tidepool_engine/graph.py`,
+   mode split, and real embeddings-based content analysis (§5.1 Tier
+   2's v1 scope) are all **done** — `engine/tidepool_engine/graph.py`,
    `scoring.py`, `rules.py`, `clustering.py`, `maintenance.py`,
-   `ordering.py`, `observations.py`. Real embeddings-based content
-   analysis (§5.1 Tier 2's v1 scope) is the one remaining open item in
-   this step — see Current status/Next steps below for specifics.
+   `ordering.py`, `observations.py`, `embeddings.py`. See Current
+   status for specifics.
 4. **Actions**: grouping/ungrouping execution and correction-message
    triggers are **done**, on the extension side (`extension/background.js`,
    Mukil's Lane 2 — see "Extension-side execution" below). Dock reordering
@@ -1746,14 +1747,119 @@ unaffected by this change, which touches only extension code).
 
 No other issues found this pass.
 
+### Real embeddings-based content analysis is done (2026-09-13) — SPEC.md §5.1 Tier 2 v1 scope
+
+The one remaining engine-track item that wasn't blocked on a sensor
+cofounder (see the "Next steps" entry this replaces). Shrihan chose a
+**local embedding model over an external API call**, explicitly to
+preserve the "entirely local" positioning for page text — the most
+sensitive data type this product would ever touch.
+
+- **`embeddings.py` (new)** — `fastembed` (Qdrant's ONNX-runtime-based
+  library, no `torch` dependency), default model
+  `BAAI/bge-small-en-v1.5` (384-dim), used as-is: a starting choice,
+  not a measured one. This is the engine's first real runtime
+  dependency (`pyproject.toml`, previously `dependencies = []`).
+  Verified live (not just against tests): the exact motivating example
+  from this file's own content-similarity entry above ("Best cast iron
+  skillets" vs. "How to season carbon steel pans") scores 0.68 cosine;
+  an unrelated pair ("...quarterly earnings report...") scores 0.39 —
+  comfortably validates `EMBEDDING_SIMILARITY_MIN_COSINE = 0.6` against
+  the case it was chosen for, not just asserted.
+- **Raw page text is never stored durably.** A new
+  `pending_embedding_text` table (db.py) stages it only until the next
+  periodic embeddings pass computes a vector and deletes the row —
+  bounded to a few minutes, never persisted long-term. Only the
+  embedding itself lands in `target_embeddings`, a fixed 384-dim vector
+  not practically reversible to the original text. Directly answers
+  this file's own earlier-flagged concern ("materially more sensitive
+  stored data than a title ever carries").
+- **Content-hash caching**: `target_embeddings.content_hash` (sha256 of
+  the page text) lets the staging step no-op when a tab's extracted
+  text hasn't changed since it was last embedded — "cached per URL, pay
+  once" per SPEC.md, done per-exact-content rather than per-URL.
+- **Computed off the asyncio event loop thread, on purpose.**
+  `bridge.py`'s `handle_event` only ever does the cheap part (hash +
+  stage, synchronous, same as every other handler) when a tab focus
+  event carries `target.page_text`. The actual model call — real CPU
+  work, not the "fast local disk I/O" this bridge's existing
+  blocking-is-fine reasoning covers — happens in a new
+  `main.py._embeddings_loop` (every 5 minutes, shorter than the hourly
+  rollup/observations cadence since clustering benefits from fresher
+  embeddings) via `loop.run_in_executor`, so one slow embed call never
+  stalls this single-threaded server's other concurrent client
+  messages. `embeddings.process_pending` is a synchronous convenience
+  wrapper around the same read/embed/store primitives, used by tests
+  (with an injected deterministic fake `embed_fn`, never the real
+  model) but deliberately not called by the real loop, which needs an
+  `await` per item the synchronous signature can't express.
+- **Injectable embedder, real model import deferred inside
+  `default_embed_text`**, not at module top level — so importing
+  `tidepool_engine.embeddings` (and this whole test suite's collection
+  step) never depends on `fastembed` actually being installed. Every
+  test injects a fake embedder; the suite stays offline-safe and fast
+  (282 tests, ~0.5s, up from 263 — this work added no meaningful
+  runtime, since no test ever touches the real model).
+- **`clustering.py`**: `cluster_ungrouped_targets` now has three
+  additive signals, not two — behavior, the existing title/domain
+  heuristic (kept as a fallback for a target with no embedding yet, not
+  replaced), and real embedding cosine similarity
+  (`_embedding_similarity_weight`, threshold-gated at
+  `EMBEDDING_SIMILARITY_MIN_COSINE = 0.6`, contributing
+  `EMBEDDING_SIMILARITY_WEIGHT = 1.2` past that bar — same
+  "strong enough to cross `MIN_CLUSTER_EDGE_WEIGHT` alone" tier as
+  `SAME_DOMAIN_CONTENT_WEIGHT`, since a confident semantic match is at
+  least as strong evidence as an exact domain match). One batch fetch
+  (`embeddings.get_embeddings_for_targets`) prefetches the whole
+  ungrouped pool's embeddings before the O(n²) pairwise loop, same
+  pattern the existing `edge_rows` batch fetch already uses.
+- **Extension side (`background.js`/`manifest.json`)**: new
+  `extractPageText(tabId)` via `chrome.scripting.executeScript`
+  (`document.body.innerText`, capped at `MAX_PAGE_TEXT_CHARS = 4000`),
+  fails soft (returns `null`) on chrome://, extension pages, the PDF
+  viewer, or any injection-blocked site — falls back to the existing
+  title/domain signal for that tab, never blocks or errors the focus
+  event. `flushCurrentFocus` is now `async` and `await`s extraction
+  before sending, so `page_text` rides along as just another field on
+  the same focus event rather than needing a second message/ack
+  correlation — verified this doesn't reintroduce the ack-ordering bug
+  fixed earlier this session, since extraction only adds latency before
+  a send, never reorders sends relative to each other. **A real,
+  visible permission scope-up**: `"scripting"` permission plus
+  `"host_permissions": ["http://*/*", "https://*/*"]` — `activeTab`
+  isn't sufficient here since extraction needs to run on ordinary
+  programmatic tab switches, not just after a user gesture on the
+  extension icon. Flagged plainly, not slipped in quietly, since this
+  is the real cost of the local-model choice Shrihan made explicitly.
+- **Never run against real Chrome** — same standing blocker this file
+  already documents for all of Lane 2's extension-side work
+  (`--load-extension` doesn't work on this machine's Chrome 153.x, and
+  there's no way to click "Load Unpacked" without a human). Verified:
+  `node --check` (syntax only), the full engine test suite (282
+  passed), and the real `fastembed` model end-to-end outside the test
+  suite (a throwaway script, not part of the repo) — confirmed it
+  actually loads, returns 384-dim vectors, and separates the
+  skillets/carbon-steel example correctly. Not verified: `executeScript`
+  actually extracting real page text from a real tab, or the whole
+  pipeline (extraction → bridge → staging → periodic embed → cluster)
+  running end-to-end against a live browser session.
+- **Known, stated limitation, not solved here**: swapping the
+  embedding model later would silently mix incompatible-dimension
+  vectors between old and new `target_embeddings` rows, since
+  `content_hash` isn't keyed to a model version. No `model_version`
+  guard column for v1 — clearing `target_embeddings` by hand is the fix
+  if the model ever changes, not something handled automatically yet
+  with only one model ever in play.
+
 ### Next steps (engine track), in order
 
 `dock_order`/quit-candidate work, the learned-about-you ledger,
 context-split detection, deep clean mode, per-kind/rate-limited
 notification delivery for the two observation-queue types, §8.1
 resource cost's engine-side half, dock-clustering decision logic and
-naming, per-tab time-share, and the dead-group/dead-tab weekly digest
-(previously top of this list) are all done — see above.
+naming, per-tab time-share, the dead-group/dead-tab weekly digest, and
+real embeddings-based content analysis (previously top of this list)
+are all done — see above.
 
 1. **§8.1 resource cost, the remaining sensor-side half** — genuinely
    blocked, not just deprioritized: neither sensor calls any OS
@@ -1775,15 +1881,6 @@ naming, per-tab time-share, and the dead-group/dead-tab weekly digest
    yet on either platform. Once that lands, `sessions.py`'s restore
    plan needs to actually populate `files`/`window_bounds` instead of
    always returning them empty.
-4. **Real embeddings-based content analysis** — `SPEC.md` §5.1 Tier 2
-   v1 scope ("co-occurrence graph + on-device embeddings"), not an
-   optional deferred item (see the correction in the content-similarity
-   entry above). Title/domain matching is a deliberate interim stand-in,
-   not the final answer. Sequenced here, after the items above, by
-   explicit choice, not because it's lower-priority per the spec — needs
-   a new extension capability to extract page text, a real embedding
-   mechanism, and a packaging decision (external API vs. a bundled local
-   model, this package's first real runtime dependency). Not started.
 
 Two things adjacent to this track but NOT in it, worth knowing about --
 **both now done, on the extension side, as of Mukil's Lane 2 work (see

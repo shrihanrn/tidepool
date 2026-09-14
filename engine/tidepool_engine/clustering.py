@@ -7,27 +7,28 @@ over the subgraph restricted to ungrouped targets and edges above
 MIN_CLUSTER_EDGE_WEIGHT, nothing more elaborate. A cluster of one
 target isn't a group; MIN_CLUSTER_SIZE requires at least two.
 
-**That combined weight has two sources, added together: behavior (the
-co-occurrence graph, `edges` table, decayed same as everywhere else) and
-content (title/domain similarity, computed fresh at query time below,
-never persisted or decayed).** Content was added specifically because
-behavior has a real, structural blind spot: `graph.SWITCH_WINDOW_MS`
-(5 minutes) means two tabs about the same thing, visited further apart
-than that, never build a co-occurrence edge no matter how related they
-actually are -- three articles on one topic read across a day, with a
-meeting in between, for instance. Content similarity closes that gap
-without becoming a second, competing clustering system: it's just
-another number added into the same threshold check `cluster_ungrouped_targets`
-already does. A content match doesn't decay the way a behavioral edge
-does -- two pages being about the same topic isn't a fact that weakens
-with elapsed time -- so it's computed fresh on every call
-(`_content_similarity_weight`) rather than stored in `edges` or run
-through `graph.reinforce_edge`. Scoped to title/domain only for now
-(already available on every target) as a deliberate interim stand-in --
-real embeddings-based content analysis is `SPEC.md` §5.1 Tier 2 v1
-scope ("co-occurrence graph + on-device embeddings"), not a deferred
-nice-to-have; it's sequenced after other build-order items by explicit
-choice, not because the spec treats it as lower priority. See CLAUDE.md.
+**That combined weight has three sources, added together: behavior (the
+co-occurrence graph, `edges` table, decayed same as everywhere else),
+title/domain similarity (computed fresh at query time below, never
+persisted or decayed), and real embedding similarity (`embeddings.py`,
+cosine similarity between two tabs' cached page-text embeddings).**
+Content signal was added specifically because behavior has a real,
+structural blind spot: `graph.SWITCH_WINDOW_MS` (5 minutes) means two
+tabs about the same thing, visited further apart than that, never build
+a co-occurrence edge no matter how related they actually are -- three
+articles on one topic read across a day, with a meeting in between, for
+instance. Neither content signal decays the way a behavioral edge does
+-- two pages being about the same topic isn't a fact that weakens with
+elapsed time -- so both are computed fresh on every call rather than
+stored in `edges` or run through `graph.reinforce_edge`. The title/domain
+heuristic (`_content_similarity_weight`) was originally built as a
+deliberate interim stand-in for real embeddings-based content analysis
+(`SPEC.md` §5.1 Tier 2 v1 scope, "co-occurrence graph + on-device
+embeddings") -- that's built now (`_embedding_similarity_weight`,
+`embeddings.py`), but the title/domain heuristic stays in place as a
+*fallback*, not replaced: a target whose page text was never extracted,
+or hasn't been embedded yet by the periodic pass, still gets some
+content signal instead of none. See CLAUDE.md for the full history.
 
 **Naming**: SPEC.md's Tier 3 envisioned an on-device LLM call (Chrome's
 Prompt API) for this. That API is JavaScript-only, reachable from the
@@ -51,7 +52,7 @@ import sqlite3
 from collections import Counter, defaultdict, deque
 from typing import Any, Optional
 
-from . import db, graph, scoring
+from . import db, embeddings, graph, scoring
 
 # Starting guesses, not measured values -- tune once there's real usage
 # to check them against, consistent with every other constant like this
@@ -74,6 +75,17 @@ DOMINANT_DOMAIN_RATIO = 0.5
 SAME_DOMAIN_CONTENT_WEIGHT = 1.2
 RELATED_DOMAIN_CONTENT_WEIGHT = 0.6
 TITLE_KEYWORD_CONTENT_WEIGHT = 0.4
+# A confident semantic match (real embeddings, see embeddings.py) is at
+# least as strong evidence as an exact domain match -- same "strong
+# enough to cross MIN_CLUSTER_EDGE_WEIGHT alone" tier as
+# SAME_DOMAIN_CONTENT_WEIGHT, not the weaker "needs to stack with
+# something else" tier the title/domain fallback signals use. Only
+# applied once cosine similarity clears
+# embeddings.EMBEDDING_SIMILARITY_MIN_COSINE -- a flat bonus past that
+# bar, not a continuously scaled one, matching this module's existing
+# style (every other content signal here is a flat threshold+bonus, not
+# a formula) -- starting choice, tune once there's real usage.
+EMBEDDING_SIMILARITY_WEIGHT = 1.2
 
 # Dock clustering (see cluster_apps below) -- separate constants from
 # the tab-clustering ones above even though they start at the same
@@ -245,6 +257,19 @@ def _content_similarity_weight(
     return weight
 
 
+def _embedding_similarity_weight(vec_a: Optional[list[float]], vec_b: Optional[list[float]]) -> float:
+    """Pure function, no DB access -- mirrors `_content_similarity_weight`'s
+    shape. Either vector missing (no embedding yet for that target) is
+    simply "no signal from this source", not an error -- the caller
+    still has behavior and the title/domain fallback to fall back on.
+    """
+    if vec_a is None or vec_b is None:
+        return 0.0
+    if embeddings.cosine_similarity(vec_a, vec_b) >= embeddings.EMBEDDING_SIMILARITY_MIN_COSINE:
+        return EMBEDDING_SIMILARITY_WEIGHT
+    return 0.0
+
+
 def suggest_cluster_name(titles: list[str], domains: list[Optional[str]]) -> str:
     """Pure function, no DB access -- deliberately separate from the
     clustering query so naming logic is trivially testable on its own.
@@ -330,6 +355,11 @@ def cluster_ungrouped_targets(
         decayed = weight * scoring.decay_factor(now_ms - last_reinforced)
         behavioral_weight[graph._canonical_pair(a_id, b_id)] = decayed
 
+    # One batch fetch, same reasoning as edge_rows above -- avoids an
+    # O(n^2) DB hit pattern for a value that's cheap to look up once per
+    # target and reuse across every pair it appears in.
+    embedding_by_id = embeddings.get_embeddings_for_targets(conn, profile_id, sorted(ungrouped_ids))
+
     # Every pair of ungrouped targets is considered here, not just ones
     # with an existing edge row -- a content-only match (e.g. two tabs on
     # the same domain that have never co-occurred) has no edge row to
@@ -341,8 +371,12 @@ def cluster_ungrouped_targets(
     for i, a_id in enumerate(sorted_ids):
         for b_id in sorted_ids[i + 1 :]:
             pair = graph._canonical_pair(a_id, b_id)
-            combined = behavioral_weight.get(pair, 0.0) + _content_similarity_weight(
-                id_to_row[a_id][1], id_to_row[a_id][2], id_to_row[b_id][1], id_to_row[b_id][2]
+            combined = (
+                behavioral_weight.get(pair, 0.0)
+                + _content_similarity_weight(
+                    id_to_row[a_id][1], id_to_row[a_id][2], id_to_row[b_id][1], id_to_row[b_id][2]
+                )
+                + _embedding_similarity_weight(embedding_by_id.get(a_id), embedding_by_id.get(b_id))
             )
             if combined >= min_edge_weight:
                 adjacency[a_id].add(b_id)

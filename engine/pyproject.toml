@@ -3,7 +3,12 @@ name = "tidepool-engine"
 version = "0.1.0"
 description = "Tidepool engine: schema, storage, scoring, and the bridge-2 socket server"
 requires-python = ">=3.10"
-dependencies = []
+# fastembed: the engine's first real runtime dependency -- real
+# embeddings-based content analysis (SPEC.md §5.1 Tier 2 v1 scope,
+# embeddings.py). Chosen over sentence-transformers specifically to
+# avoid a torch dependency for a desktop app that needs to run (and
+# eventually ship bundled) locally.
+dependencies = ["fastembed"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]

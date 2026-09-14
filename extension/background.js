@@ -24,6 +24,15 @@ const MIN_FOCUS_DURATION_MS = 750;
 // standing entry in Now/You.
 const TRACKABLE_URL_PATTERN = /^https?:\/\//i;
 
+// SPEC.md §5.1 Tier 2 v1 scope: real embeddings-based content analysis
+// (engine/tidepool_engine/embeddings.py). A cap on how much extracted page
+// text ever leaves this machine per event -- bounds message size and, since
+// raw page text is real page content (more sensitive than anything else
+// this extension already sends), keeps exposure bounded even before the
+// engine's own "never stored durably past the next embeddings pass"
+// handling takes over. Starting guess, not a measured value.
+const MAX_PAGE_TEXT_CHARS = 4000;
+
 let port = null;
 let currentTabId = null;
 let focusStartedAt = null;
@@ -321,11 +330,36 @@ async function executeSessionRestore(plan) {
   }
 }
 
+// SPEC.md §5.1 Tier 2 v1 scope: real embeddings-based content analysis.
+// Extracts the focused tab's visible text for the engine to embed
+// (engine/tidepool_engine/embeddings.py) -- only ever called for a tab that
+// already cleared MIN_FOCUS_DURATION_MS (see flushCurrentFocus below), same
+// "don't do this on every fleeting glance" gating the rest of this file
+// already applies to sending a focus event at all.
+//
+// Fails soft, always: chrome://, extension pages, the PDF viewer, and any
+// site that blocks script injection all reject executeScript -- caught here
+// and turned into `null` rather than thrown, so a page this can't read
+// simply falls back to the engine's existing title/domain content signal
+// instead of blocking or erroring the whole focus event.
+async function extractPageText(tabId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => document.body?.innerText ?? "",
+    });
+    if (!result) return null;
+    return result.slice(0, MAX_PAGE_TEXT_CHARS);
+  } catch (e) {
+    return null;
+  }
+}
+
 // Ends the focus period for whatever tab was previously active and
 // reports it as one focus event with the actual dwell time -- SPEC.md
 // §5.3 reinforcement is weighted by how long the user actually stayed,
 // so duration has to be measured here, not guessed later.
-function flushCurrentFocus() {
+async function flushCurrentFocus() {
   if (currentTabId === null || focusStartedAt === null) return;
 
   const durationMs = Date.now() - focusStartedAt;
@@ -342,19 +376,30 @@ function flushCurrentFocus() {
 
   if (durationMs < MIN_FOCUS_DURATION_MS) return;
 
-  chrome.tabs.get(tabId, (tab) => {
+  chrome.tabs.get(tabId, async (tab) => {
     if (chrome.runtime.lastError || !tab || !tab.url) return;
     if (!TRACKABLE_URL_PATTERN.test(tab.url)) return;
+
+    // Awaited before send() rather than fired off separately -- keeps
+    // page_text as just another field on the one focus event this tab
+    // already sends, with no new message/ack correlation needed. This
+    // adds extraction latency before the send, but never reorders sends
+    // relative to each other, so pendingTargetAcks' ordering guarantee
+    // (fixed earlier this session) is unaffected.
+    const pageText = await extractPageText(tabId);
+
     pendingTargetAcks.push({ kind: "focus", tabId });
+    const target = {
+      kind: "tab",
+      url: tab.url,
+      title: tab.title || tab.url,
+      pinned: !!tab.pinned,
+    };
+    if (pageText) target.page_text = pageText;
     send({
       type: "event",
       kind: "focus",
-      target: {
-        kind: "tab",
-        url: tab.url,
-        title: tab.title || tab.url,
-        pinned: !!tab.pinned,
-      },
+      target,
       ts: startedAt,
       duration_ms: durationMs,
     });

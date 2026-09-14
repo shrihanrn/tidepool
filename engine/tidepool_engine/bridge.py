@@ -36,6 +36,7 @@ from typing import Any, Optional
 from . import (
     clustering,
     db,
+    embeddings,
     graph,
     hashing,
     ledger,
@@ -119,6 +120,17 @@ def handle_event(conn: sqlite3.Connection, profile_id: str, message: dict[str, A
         if err:
             return {"type": "error", "message": err}
         resolved_target_id = db.upsert_target(conn, profile_id, target_input)
+
+        # SPEC.md §5.1 Tier 2 v1 scope: real embeddings-based content
+        # analysis. Only ever attached to a fresh `target` descriptor (a
+        # `close`, which references target_id alone, never carries page
+        # text) and only for tabs -- apps/files have no page text.
+        # Cheap and synchronous (hash + stage) -- see embeddings.py's
+        # module doc comment for why the actual model call happens
+        # elsewhere, off the event loop thread.
+        page_text = target.get("page_text")
+        if target.get("kind") == "tab" and page_text:
+            embeddings.queue_pending_text(conn, profile_id, resolved_target_id, page_text)
     else:
         return {"type": "error", "message": "event needs either target or target_id"}
 

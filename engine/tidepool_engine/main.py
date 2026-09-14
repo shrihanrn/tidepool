@@ -14,7 +14,14 @@ from __future__ import annotations
 import asyncio
 import sys
 
-from . import bridge, db, observations, rollup
+from . import bridge, db, embeddings, observations, rollup
+
+# Shorter than the hourly rollup/observations cadence -- clustering
+# benefits from fresher embeddings, and the pending queue is normally
+# small (bounded by how many tabs got real focus time since the last
+# pass), so a more frequent check is cheap. Starting guess, same spirit
+# as every other interval constant in this engine.
+EMBEDDINGS_LOOP_INTERVAL_S = 5 * 60
 
 
 async def _rollup_loop(conn, profile_id: str) -> None:
@@ -54,6 +61,31 @@ async def _observations_loop(conn, profile_id: str) -> None:
         await asyncio.sleep(60 * 60)
 
 
+async def _embeddings_loop(conn, profile_id: str) -> None:
+    """SPEC.md §5.1 Tier 2 v1 scope: the actual model-inference half of
+    real embeddings-based content analysis. `bridge.py`'s handle_event
+    only ever stages raw page text (cheap); this loop is what turns
+    staged text into a real vector, via `embeddings.default_embed_text`
+    run through `loop.run_in_executor` so the (possibly slow) model call
+    never blocks this single-threaded event loop from serving other
+    concurrent client messages while it runs -- see embeddings.py's
+    module doc comment for the full reasoning.
+    """
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            processed = 0
+            for target_id, content_hash, page_text in embeddings.pending_targets(conn, profile_id):
+                vector = await loop.run_in_executor(None, embeddings.default_embed_text, page_text)
+                embeddings.store_embedding(conn, profile_id, target_id, content_hash, vector)
+                processed += 1
+            if processed:
+                print(f"tidepool-engine: embedded {processed} pending target(s)", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 -- must not kill the loop
+            print(f"tidepool-engine: embeddings loop failed: {e}", file=sys.stderr)
+        await asyncio.sleep(EMBEDDINGS_LOOP_INTERVAL_S)
+
+
 async def _main() -> None:
     profile_id = db.default_profile_id()
     conn = db.open_db(profile_id)
@@ -62,6 +94,7 @@ async def _main() -> None:
     await asyncio.gather(
         _rollup_loop(conn, profile_id),
         _observations_loop(conn, profile_id),
+        _embeddings_loop(conn, profile_id),
         bridge.serve(conn, profile_id),
     )
 
