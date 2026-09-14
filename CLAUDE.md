@@ -155,7 +155,30 @@ ledger, and SPEC.md §6.3's dedicated design pass.
 3. Windows app-relaunch-by-identity — spawning a Windows app given its
    exe path, for session restore (§10) once `sessions.py`'s restore
    plan is consumed by anything.
-4. Later, not now: Windows code signing (§14 step 6) — real time budget
+4. **New: real per-app resource sampling (§8.1)** — the engine side of
+   this is done now (`resource_cost.py`, `docs/MIGRATION-python-engine.md`-
+   style message contract) and waiting on real numbers. Periodically
+   (every few minutes is plenty — `SAMPLE_STALENESS_MS` in
+   `resource_cost.py` gives 15 minutes of slack) query memory + CPU% for
+   whichever app targets `app_sensor.rs` is already tracking (no need to
+   enumerate every process on the system, only ones this sensor already
+   knows about via its own focus/idle tracking) and send one
+   `resource_sample` message per app: `{"type": "resource_sample",
+   "target_id": "...", "ts": ..., "memory_bytes": ..., "cpu_percent":
+   ...}` — either numeric field can be omitted if not available, not
+   both. `target_id` needs the same kind of local pid→target_id map
+   `background.js` already keeps for tabs (`tabTargetIds`, learned from
+   focus-event acks) — `app_sensor.rs` doesn't have an equivalent yet,
+   since it's never needed to reference a target by id after creating
+   it. Starting point for the Win32 side: `GetProcessMemoryInfo`
+   (`PROCESS_MEMORY_COUNTERS.WorkingSetSize`) for memory,
+   `GetProcessTimes` deltas over the sampling interval for CPU% — verify
+   against your own testing, these are a starting point, not a spec.
+   **Do not attempt a battery/energy number** — real per-process energy
+   attribution on Windows goes through niche, undocumented-adjacent ETW
+   power-estimation APIs, a meaningfully bigger and separate task; not
+   in scope here, see CLAUDE.md's Current status entry for §8.1 for why.
+5. Later, not now: Windows code signing (§14 step 6) — real time budget
    needed, don't start until the above is stable.
 
 **Mukil (macOS), after current extension-check/sleep-lock/calibration
@@ -170,23 +193,41 @@ dependency, mirrors Saarang's Windows lane exactly:*
    allowlist approach as Saarang's item 2, same hard graceful-only
    requirement.
 3. macOS app-relaunch-by-bundle-id, for session restore.
-4. Later, not now: macOS notarization (§14 step 6).
+4. **New: real per-app resource sampling (§8.1)** — same task as
+   Saarang's item 4 above, same message contract
+   (`resource_cost.py`/`resource_sample`), same "sample only what
+   `app_sensor_macos.rs` already tracks, every few minutes" cadence, same
+   local pid/bundle-id→target_id map needed (mirrors `background.js`'s
+   `tabTargetIds`, which this file has no equivalent of yet). Starting
+   point for the macOS side: `proc_pid_rusage` (libproc, already
+   reachable the same way `CGEventSourceSecondsSinceLastEventType` was
+   declared directly against a framework in this file rather than
+   pulling in a new wrapper crate) with `RUSAGE_INFO_V4` —
+   `ri_resident_size` for memory, `ri_user_time`/`ri_system_time` deltas
+   between two samples for CPU% — verify against your own testing, this
+   is a starting point, not a spec. **Do not attempt a battery/energy
+   number** — macOS's real per-process energy-impact figure (what
+   Activity Monitor's Energy tab shows) comes from an internal API
+   without a clean public equivalent, a meaningfully bigger and separate
+   task; not in scope here, see CLAUDE.md's Current status entry for
+   §8.1 for why.
+5. Later, not now: macOS notarization (§14 step 6).
 
 *Lane 2 — extension-side JS, `extension/background.js`, genuinely
 OS-agnostic (assigned here because your machine is the one that can
 test it end-to-end, not because it's Mac-specific work) — done, with
 caveats, see "Extension-side execution" below for full detail:*
-5. `organize_plan` execution — done (`executeOrganizePlan`). Three
+6. `organize_plan` execution — done (`executeOrganizePlan`). Three
    passes (membership/naming/color, ungrouping, ordering), plus a
    self-suppression mechanism so executing the engine's own plan doesn't
    get reported back as a user correction.
-6. Correction-message triggers — done for three of the four:
+7. Correction-message triggers — done for three of the four:
    `moved_tab`/`recolored_group`/`reordered_group` all have real Chrome
    event listeners now. `set_closure_preference` still has no trigger and
    structurally can't from this file alone — it needs a rundown UI action
    that doesn't exist yet (same gap the Tier 1 entry above already
    documents), not a Chrome tab/group event.
-7. Session-tab restore — done (`executeSessionRestore`), with a known
+8. Session-tab restore — done (`executeSessionRestore`), with a known
    data-model limitation (`domain`-only, no full URL stored anywhere —
    see below).
 
@@ -1337,6 +1378,24 @@ theoretical.
   kind of dishonest precision SPEC.md warns against, just relocated to
   a different field. Left unbuilt and stated as such, not quietly
   faked.
+- **Browser-aggregate memory (the other half of SPEC.md's tab guidance
+  — "report browser-aggregate memory + cheap flags instead") turned out
+  to be buildable immediately, not blocked, once actually worked
+  through** — an earlier pass through this file overstated the gap as
+  needing "a way to identify which app target is the browser" as if no
+  such mechanism existed; `app_sensor.rs` already has exactly that
+  mechanism, `BROWSER_EXE_NAMES`/`is_browser_exe`, just built for an
+  unrelated purpose (its own title-tracking fallback). `resource_cost.py`'s
+  `is_browser_app_bundle_id` reuses that same recognition (bundle-id
+  exact match on macOS, lowercase exe-filename-suffix match on Windows,
+  since a Windows `app_bundle_id` is a full path, not a bare name) and
+  `browser_resource_costs` reports a recognized browser's own
+  whole-process cost as its own list — `rundown.py`'s new
+  `browser_resource_cost` field — separate from `resource_cost` so a
+  client can show it beside tab rows without ever attributing a number
+  to an individual tab. No new sensor capability needed: once a browser
+  sends the exact same `resource_sample` message any other app would,
+  this just works.
 - `maintenance.find_quit_candidates` now attaches each candidate's
   `resource_cost` and sorts by it — SPEC.md §8.1's own requirement,
   "resource cost... factors into sort order: idle+expensive outranks
@@ -1350,8 +1409,8 @@ theoretical.
   `app_sensor.rs` nor `app_sensor_macos.rs` calls any OS process-info
   API yet, and that capability isn't in either cofounder's current task
   list, same honest framing as `dock_order`'s "the decision is ready,
-  the execution isn't" gap before Saarang/Mukil picked it up. 14 new
-  tests (221 total, all passing).
+  the execution isn't" gap before Saarang/Mukil picked it up. 29 new
+  tests across both passes (236 total, all passing).
 
 **Still not started**: the dead-group/dead-tab weekly digest described
 above, and real per-process sampling on either sensor (the remaining

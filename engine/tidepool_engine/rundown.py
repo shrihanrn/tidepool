@@ -31,8 +31,16 @@ calls any OS process-info API yet to actually produce one -- SPEC.md
 exactly right, and now there's a concrete message shape for whichever
 sensor track picks this up to send. Per-tab entries are deliberately
 never included here, same "do not fake per-tab memory precision"
-requirement as always -- see `resource_cost.py` for the tab-attribution
-gap this doesn't attempt to solve.
+requirement as always.
+
+**`browser_resource_cost` is `resource_cost.browser_resource_costs`** --
+the other half of SPEC.md's tab guidance ("report browser-aggregate
+memory... instead"): a recognized browser's own whole-process cost,
+listed separately from `resource_cost` so a client can show it beside
+tab rows without attributing a number to any individual tab. Same
+"empty until a sensor sends real samples" caveat as everything else
+here -- the recognition logic (`is_browser_app_bundle_id`) is real and
+tested today, it just has nothing to report until a sample exists.
 
 **`quit_candidates` (SPEC.md §9.1)** is `maintenance.find_quit_candidates`
 -- idle, allowlisted apps, each carrying its own `resource_cost` entry
@@ -77,5 +85,6 @@ def build_rundown(conn: sqlite3.Connection, profile_id: str, now_ms: int, mode: 
         "quick_lookup": maintenance_result["quick_lookup"],
         "evictions": maintenance_result["relocations"],
         "resource_cost": resource_cost.all_current_resource_costs(conn, profile_id, now_ms),
+        "browser_resource_cost": resource_cost.browser_resource_costs(conn, profile_id, now_ms),
         "quit_candidates": quit_candidates,
     }

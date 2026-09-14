@@ -212,6 +212,24 @@ def test_rundown_resource_cost_reflects_a_real_sample(conn):
     assert rundown["resource_cost"][0]["memory_bytes"] == 2_100_000_000
 
 
+def test_rundown_browser_resource_cost_is_separate_from_resource_cost(conn):
+    from tidepool_engine.resource_cost import record_sample
+
+    chrome = upsert_target(conn, "test-profile", TargetInput(kind="app", title="Chrome", app_bundle_id="com.google.Chrome"))
+    other_app = upsert_target(conn, "test-profile", TargetInput(kind="app", title="Notes", app_bundle_id="com.example.notes"))
+    record_sample(conn, "test-profile", chrome, ts=1000, memory_bytes=4_200_000_000, cpu_percent=8.0)
+    record_sample(conn, "test-profile", other_app, ts=1000, memory_bytes=100, cpu_percent=1.0)
+
+    rundown = build_rundown(conn, "test-profile", now_ms=1000)
+
+    # Both apps' whole-process cost is in the general resource_cost list...
+    assert {c["target_id"] for c in rundown["resource_cost"]} == {chrome, other_app}
+    # ...but only the recognized browser also appears in browser_resource_cost,
+    # which is what a client would show beside tab rows per SPEC.md's
+    # "browser-aggregate memory, not per-tab" guidance.
+    assert {c["target_id"] for c in rundown["browser_resource_cost"]} == {chrome}
+
+
 def test_rundown_previews_deep_clean_without_applying_it(conn):
     """mode=MODE_DEEP_CLEAN must preview a Tier 0 relocation the rundown
     would otherwise never report (basic mode never evicts manually_grouped

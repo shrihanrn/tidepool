@@ -9,6 +9,8 @@ from tidepool_engine.db import TargetInput, migrate, upsert_target
 from tidepool_engine.resource_cost import (
     SAMPLE_STALENESS_MS,
     all_current_resource_costs,
+    browser_resource_costs,
+    is_browser_app_bundle_id,
     record_sample,
     resource_cost_for_target,
 )
@@ -142,3 +144,58 @@ def test_bridge_resource_sample_for_unknown_target_errors_not_crashes(conn):
         conn, "test-profile", {"type": "resource_sample", "target_id": "does-not-exist", "ts": 1000, "cpu_percent": 1.0}
     )
     assert response["type"] == "error"
+
+
+# --- browser-aggregate memory (the tab side of SPEC.md's "do not fake --------
+# per-tab memory... report browser-aggregate memory instead" guidance) -------
+
+
+@pytest.mark.parametrize(
+    "app_bundle_id",
+    [
+        "com.google.Chrome",
+        "com.brave.Browser",
+        "com.vivaldi.Vivaldi",
+        "com.microsoft.edgemac",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "/Applications/Chrome.app/chrome.exe",  # forward slashes, still matches by file name
+    ],
+)
+def test_known_browsers_are_recognized(app_bundle_id):
+    assert is_browser_app_bundle_id(app_bundle_id) is True
+
+
+@pytest.mark.parametrize(
+    "app_bundle_id", ["com.jetbrains.intellij", r"C:\Windows\System32\notepad.exe", None, ""]
+)
+def test_non_browsers_are_not_recognized(app_bundle_id):
+    assert is_browser_app_bundle_id(app_bundle_id) is False
+
+
+def test_browser_resource_costs_includes_only_recognized_browsers_with_fresh_samples(conn):
+    chrome = _app(conn, "com.google.Chrome", title="Chrome")
+    intellij = _app(conn, "com.jetbrains.intellij", title="IntelliJ")
+    record_sample(conn, "test-profile", chrome, ts=1000, memory_bytes=4_200_000_000, cpu_percent=8.0)
+    record_sample(conn, "test-profile", intellij, ts=1000, memory_bytes=1_000_000_000, cpu_percent=5.0)
+
+    costs = browser_resource_costs(conn, "test-profile", now_ms=1000)
+
+    assert len(costs) == 1
+    assert costs[0]["target_id"] == chrome
+    assert costs[0]["memory_bytes"] == 4_200_000_000
+
+
+def test_browser_resource_costs_excludes_a_browser_with_no_fresh_sample(conn):
+    _app(conn, "com.google.Chrome", title="Chrome")
+    assert browser_resource_costs(conn, "test-profile", now_ms=1000) == []
+
+
+def test_browser_resource_costs_can_include_more_than_one_browser(conn):
+    chrome = _app(conn, "com.google.Chrome", title="Chrome")
+    edge = _app(conn, "com.microsoft.edgemac", title="Edge")
+    record_sample(conn, "test-profile", chrome, ts=1000, memory_bytes=1, cpu_percent=1.0)
+    record_sample(conn, "test-profile", edge, ts=1000, memory_bytes=2, cpu_percent=2.0)
+
+    costs = browser_resource_costs(conn, "test-profile", now_ms=1000)
+    assert {c["target_id"] for c in costs} == {chrome, edge}

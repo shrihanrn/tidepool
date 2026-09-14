@@ -7,14 +7,24 @@ gaps below).
 **Applications get real numbers; tabs deliberately do not.** SPEC.md is
 explicit: "do not fake per-tab memory precision... report browser-
 aggregate memory + cheap flags instead." This module only ever reports
-cost for `app`-kind targets. Attributing browser-aggregate memory back
-to individual tabs, and cheap per-tab flags (playing media, an active
-websocket), are both real, separate pieces of scope this doesn't cover
--- the former needs a way to identify which `app` target *is* the
-browser process (no such mechanism exists in the schema today), the
-latter needs new extension-side reporting (`chrome.tabs`'s `audible`
-field, at minimum) that nothing sends yet. Flagged here rather than
-half-built with a fragile heuristic guessing which app is the browser.
+per-target cost for `app`-kind targets. Cheap per-tab flags (playing
+media, an active websocket) are still a real, separate gap this doesn't
+cover -- that needs new extension-side reporting (`chrome.tabs`'s
+`audible` field, at minimum) that nothing sends yet.
+
+**Browser-aggregate memory, the other half of that same guidance, is
+built:** `browser_resource_costs` recognizes a browser's `app_bundle_id`
+(`is_browser_app_bundle_id`, the same file-name/bundle-id matching
+`app_sensor.rs`'s `BROWSER_EXE_NAMES`/`is_browser_exe` already does for
+its own, unrelated title-tracking fallback -- reused here as precedent,
+not copied code, since Rust and Python share nothing) and reports that
+app's own resource cost -- the browser's *whole-process* memory/CPU,
+exactly like any other app, just called out separately so a client can
+show "Chrome: 4.2GB across 12 tabs" beside tab rows without ever
+attributing a fabricated number to any individual tab. This only needed
+recognizing which app *is* the browser; no new sensor capability was
+required beyond the same `resource_sample` message every other app
+already sends.
 
 **No battery-specific number is reported at all, and that's deliberate,
 not an oversight.** SPEC.md's own worked example for this section is
@@ -63,6 +73,30 @@ from . import db
 # during normal operation, short enough that a stale reading from a
 # since-closed or since-quiet app never gets presented as live.
 SAMPLE_STALENESS_MS = 15 * 60 * 1000  # 15 minutes
+
+# Same browser set as `app_sensor.rs`'s BROWSER_EXE_NAMES, split by how
+# each platform actually names an app_bundle_id (see CLAUDE.md's "The
+# Windows app sensor": a plain Win32 process's app_bundle_id is its exe
+# path, not a bundle id at all). Matched by exact bundle id on macOS,
+# by lowercase file-name suffix on Windows -- same "file name only"
+# matching `is_browser_exe` already uses, since a Windows app_bundle_id
+# is a full path (e.g. "C:\...\chrome.exe"), not a bare exe name.
+_BROWSER_BUNDLE_IDS = {
+    "com.google.Chrome",
+    "com.microsoft.edgemac",
+    "com.brave.Browser",
+    "com.vivaldi.Vivaldi",
+}
+_BROWSER_EXE_NAMES = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe"}
+
+
+def is_browser_app_bundle_id(app_bundle_id: Optional[str]) -> bool:
+    if not app_bundle_id:
+        return False
+    if app_bundle_id in _BROWSER_BUNDLE_IDS:
+        return True
+    file_name = app_bundle_id.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return file_name in _BROWSER_EXE_NAMES
 
 
 def record_sample(
@@ -136,6 +170,27 @@ def all_current_resource_costs(conn: sqlite3.Connection, profile_id: str, now_ms
     rows = conn.execute("SELECT id FROM targets WHERE profile_id = ? AND kind = 'app'", (profile_id,)).fetchall()
     costs = []
     for (target_id,) in rows:
+        cost = resource_cost_for_target(conn, profile_id, target_id, now_ms)
+        if cost:
+            costs.append(cost)
+    return costs
+
+
+def browser_resource_costs(conn: sqlite3.Connection, profile_id: str, now_ms: int) -> list[dict[str, Any]]:
+    """The browser(s)' own whole-process resource cost -- SPEC.md's
+    "browser-aggregate memory" for tabs, surfaced as its own list (not
+    attributed to any individual tab) so a client can show it beside tab
+    rows. A list, not a single value, since more than one browser
+    (Chrome and Edge, say) can realistically be open and tracked at
+    once; each entry is exactly `resource_cost_for_target`'s shape.
+    """
+    rows = conn.execute(
+        "SELECT id, app_bundle_id FROM targets WHERE profile_id = ? AND kind = 'app'", (profile_id,)
+    ).fetchall()
+    costs = []
+    for target_id, app_bundle_id in rows:
+        if not is_browser_app_bundle_id(app_bundle_id):
+            continue
         cost = resource_cost_for_target(conn, profile_id, target_id, now_ms)
         if cost:
             costs.append(cost)
