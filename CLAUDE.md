@@ -64,10 +64,13 @@ execution side has anything real to consume — flagged explicitly there,
 not glossed over).
 
 - **UI (`app/src/`, currently the default Tauri template)** — the
-  founder, personally. Three panels, onboarding/permissions flow,
-  observation queue, the learned-about-you ledger, plus SPEC.md §6.3's
-  own dedicated design pass. Not split with Claude the way the engine
-  track is — this one's explicitly the founder's own build.
+  founder plus Claude, same pairing as the engine track (corrected here
+  after an earlier pass through this file wrongly described this as a
+  founder-solo build — it was always meant to be a Claude-paired track,
+  just a separate one from engine work, not "no Claude involvement at
+  all"). Three panels, onboarding/permissions flow, observation queue,
+  the learned-about-you ledger, plus SPEC.md §6.3's own dedicated design
+  pass.
 - **The engine (Python + the extension-side JS execution work
   described below)** — the founder plus Claude, continuing the same
   track as phase 1.
@@ -130,7 +133,8 @@ status/Next steps for the implementation. Notification delivery turned
 out not to need the architecture change once assumed necessary here —
 see Current status for why.)
 
-**UI (founder, personally, not a Claude-paired track):** three panels,
+**UI (founder plus Claude — corrected here, an earlier pass through
+this file wrongly described this as founder-solo):** three panels,
 onboarding/permissions flow (this is also where the §9.1 quit-allowlist
 picker lives — "user explicitly picks, once during setup, which
 applications are quittable"), observation queue, the learned-about-you
