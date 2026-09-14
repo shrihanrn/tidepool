@@ -178,7 +178,36 @@ ledger, and SPEC.md §6.3's dedicated design pass.
    attribution on Windows goes through niche, undocumented-adjacent ETW
    power-estimation APIs, a meaningfully bigger and separate task; not
    in scope here, see CLAUDE.md's Current status entry for §8.1 for why.
-5. Later, not now: Windows code signing (§14 step 6) — real time budget
+5. **New: hover-detection feasibility spike, for a hover-stats UI idea
+   raised this session (not in SPEC.md).** The idea: hovering over a
+   real Chrome tab or a real taskbar icon shows a popup with that
+   target's stats (§8.1 resource cost, §9's `time_share` — both already
+   built engine-side). The hard part, and the actual reason this is a
+   *spike* and not a build task: there is no API for drawing a popup
+   inside Chrome's own tab strip or the OS taskbar's own rendering — the
+   only viable approach is UI Automation (Windows' accessibility API):
+   detect real mouse position, hit-test it against Chrome's tab-strip
+   UI elements (or the taskbar's button elements) to find out what's
+   under the cursor, then have Tidepool draw its *own* borderless
+   always-on-top window at that exact screen position so it looks like
+   a native tooltip. Investigate and report back before building
+   anything real:
+   - Can UI Automation reliably enumerate Chrome's tab-strip buttons and
+     get each one's screen bounds + enough identifying text (title) to
+     map back to one of this sensor's own known targets?
+   - Can it do the same for taskbar buttons (already easier, since
+     you're not reaching into another app's internal tab model, just
+     top-level windows)?
+   - What's the actual permission/reliability cost — does this need
+     anything beyond what UI Automation already requires by default,
+     and how brittle is it across a real Chrome update?
+   Report findings plainly, including "this doesn't work" as a valid,
+   useful answer — the overlay window itself (once/if this spike says
+   it's viable) is a separate, later task, and is likely the founder's
+   own UI track (Tauri can create additional always-on-top windows
+   cross-platform, no native code needed for the window itself — only
+   the hover-detection part is genuinely native).
+6. Later, not now: Windows code signing (§14 step 6) — real time budget
    needed, don't start until the above is stable.
 
 **Mukil (macOS), after current extension-check/sleep-lock/calibration
@@ -211,23 +240,36 @@ dependency, mirrors Saarang's Windows lane exactly:*
    without a clean public equivalent, a meaningfully bigger and separate
    task; not in scope here, see CLAUDE.md's Current status entry for
    §8.1 for why.
-5. Later, not now: macOS notarization (§14 step 6).
+5. **New: hover-detection feasibility spike, for a hover-stats UI idea
+   raised this session (not in SPEC.md).** Same task as Saarang's item 5
+   above, mirrored for macOS: the Accessibility API in place of UI
+   Automation. Investigate whether it can reliably enumerate Chrome's
+   tab-strip elements (via its accessibility tree) and the Dock's icon
+   elements, get each one's screen bounds + identifying text/bundle id,
+   and how brittle that is across a real Chrome update — this machine
+   already has `AXIsProcessTrusted` accessibility-permission experience
+   from the native-messaging investigation, which is a head start here.
+   Report findings plainly, "this doesn't work" included — the overlay
+   window itself is a separate, likely UI-track task once/if this is
+   confirmed viable (Tauri can create it cross-platform with no native
+   code; only the hover-detection is genuinely native).
+6. Later, not now: macOS notarization (§14 step 6).
 
 *Lane 2 — extension-side JS, `extension/background.js`, genuinely
 OS-agnostic (assigned here because your machine is the one that can
 test it end-to-end, not because it's Mac-specific work) — done, with
 caveats, see "Extension-side execution" below for full detail:*
-6. `organize_plan` execution — done (`executeOrganizePlan`). Three
+7. `organize_plan` execution — done (`executeOrganizePlan`). Three
    passes (membership/naming/color, ungrouping, ordering), plus a
    self-suppression mechanism so executing the engine's own plan doesn't
    get reported back as a user correction.
-7. Correction-message triggers — done for three of the four:
+8. Correction-message triggers — done for three of the four:
    `moved_tab`/`recolored_group`/`reordered_group` all have real Chrome
    event listeners now. `set_closure_preference` still has no trigger and
    structurally can't from this file alone — it needs a rundown UI action
    that doesn't exist yet (same gap the Tier 1 entry above already
    documents), not a Chrome tab/group event.
-8. Session-tab restore — done (`executeSessionRestore`), with a known
+9. Session-tab restore — done (`executeSessionRestore`), with a known
    data-model limitation (`domain`-only, no full URL stored anywhere —
    see below).
 
