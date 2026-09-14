@@ -1696,6 +1696,56 @@ override unilaterally). `docs/NATIVE_MESSAGING.md` and
 `docs/MIGRATION-python-engine.md` were read in full and are both still
 accurate — no edits needed.
 
+### Review pass #3 (2026-09-13) — one real bug found in `background.js`, missed by pass #2
+
+Requested explicitly (the founder, this session): a full line-by-line
+pass across the whole codebase, not scoped to the engine track this
+time. The Python engine (all 24 files under `tidepool_engine/` and
+`tests/`) was re-read in full and is clean — no new issues beyond what
+prior passes already documented; 263 tests still pass. `native_host.rs`,
+`lib.rs`, and `app_sensor_macos.rs` were also re-read and remain clean,
+consistent with pass #2's findings. `app_sensor.rs` was read in full for
+the first time (pass #2 had only confirmed Saarang hadn't started Lane 1
+Actions work yet, not read the sensor logic itself) — also clean, the
+title-debounce/UWP-identity/sleep-lock logic all hand-traced correctly
+against their own doc comments.
+
+**One real bug found in `background.js`, in code pass #2 explicitly
+called out as "no fix-worthy issues" — worth flagging that correction
+plainly, not just the fix itself.** `pendingAckTabIds` (now
+`pendingTargetAcks`) is a FIFO meant to match each outstanding `focus`
+event send to its ack, so the ack handler can learn `tabId ->
+target_id`. But `bridge.py`'s `handle_event` returns `{"type": "ack",
+"target_id": ...}` for *every* event kind, not just `focus` — a `close`
+event (sent from `chrome.tabs.onRemoved`) gets the same
+target_id-bearing ack shape. The old code shifted the FIFO on *any* ack
+carrying a `target_id`, but only ever pushed onto it from a `focus`
+send, never a `close` send. Concretely, this breaks under a realistic
+interleaving: focus event for tab A sent (pushed), close event for
+an already-known tab B sent (not pushed), a second focus event for tab
+C sent (pushed) — the close event's ack, arriving between the two focus
+acks, would shift the queue and steal the slot meant for tab C, setting
+`tabTargetIds.set(C, targetOfB)` and silently dropping C's real
+`target_id` when its own ack arrived next to an now-empty queue. This
+plausibly happens during fast tab switching/closing (well within the
+async native-messaging round trip), and corrupts `tabTargetIds` for the
+misattributed tab — which every correction trigger and
+`executeOrganizePlan` call reads to resolve a target's live `tabId`.
+
+Fixed by queuing both `focus` and `close` sends in the same FIFO
+(`pendingTargetAcks`, entries `{kind: "focus", tabId}` or `{kind:
+"close"}`), so the ack handler always pops the *actual* corresponding
+send regardless of interleaving, and only learns a `tabId ->
+target_id` mapping from a `kind: "focus"` entry. Verified with
+`node --check` (syntax only — this machine still can't load the
+extension into real Chrome, same blocker pass #2 already documented in
+"Extension-side execution" below); the mock-Chrome-API Node harness
+mentioned there was not part of the repo and wasn't reconstructed for
+this fix. Engine-side: re-ran the full Python suite (263 passed,
+unaffected by this change, which touches only extension code).
+
+No other issues found this pass.
+
 ### Next steps (engine track), in order
 
 `dock_order`/quit-candidate work, the learned-about-you ledger,

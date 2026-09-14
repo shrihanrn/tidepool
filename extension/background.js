@@ -66,20 +66,32 @@ const lastKnownGroupProps = new Map();
 const suppressGroupChangeForTabIds = new Set();
 const suppressGroupEventForGroupIds = new Set();
 
-// FIFO of tabIds whose focus event is awaiting an ack. Safe without an
-// explicit correlation id because native_host.rs processes exactly one
+// FIFO of outstanding target_id-bearing acks, in send order. Safe without
+// an explicit correlation id because native_host.rs processes exactly one
 // message at a time in a strict read-handle-write loop, and a native
 // messaging port preserves message order -- so acks arrive in the same
 // order their events were sent.
-const pendingAckTabIds = [];
+//
+// Both `focus` and `close` events get a target_id back in their ack
+// (bridge.py's handle_event returns one for every event kind, not just
+// focus) -- both must be queued here, or a close event's ack can be
+// mistaken for the next still-outstanding focus event's ack. Found during
+// a full review pass: the previous version of this queue only ever pushed
+// focus sends, so a close event interleaved between two focus sends would
+// have its ack silently steal the next focus send's queue slot --
+// misattributing that close's target_id to an unrelated tab and dropping
+// the real one, corrupting tabTargetIds for whatever tab lost its mapping.
+// Each entry is {kind: "focus", tabId} (learn tabId -> target_id) or
+// {kind: "close"} (target_id already known, nothing to learn).
+const pendingTargetAcks = [];
 
 function connect() {
   port = chrome.runtime.connectNative(HOST_NAME);
   port.onMessage.addListener((message) => {
     if (message && message.type === "ack" && message.target_id) {
-      const tabId = pendingAckTabIds.shift();
-      if (tabId !== undefined) {
-        tabTargetIds.set(tabId, message.target_id);
+      const pending = pendingTargetAcks.shift();
+      if (pending && pending.kind === "focus") {
+        tabTargetIds.set(pending.tabId, message.target_id);
       }
       return;
     }
@@ -333,7 +345,7 @@ function flushCurrentFocus() {
   chrome.tabs.get(tabId, (tab) => {
     if (chrome.runtime.lastError || !tab || !tab.url) return;
     if (!TRACKABLE_URL_PATTERN.test(tab.url)) return;
-    pendingAckTabIds.push(tabId);
+    pendingTargetAcks.push({ kind: "focus", tabId });
     send({
       type: "event",
       kind: "focus",
@@ -403,6 +415,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabTargetIds.delete(tabId);
   if (!targetId) return;
 
+  pendingTargetAcks.push({ kind: "close" });
   send({
     type: "event",
     kind: "close",
@@ -522,6 +535,6 @@ chrome.tabGroups.onMoved.addListener(async (group) => {
 // assert live.
 
 // Note: MV3 service workers can be unloaded after ~30s idle, which drops
-// in-memory focusStartedAt/tabTargetIds/pendingAckTabIds state.
+// in-memory focusStartedAt/tabTargetIds/pendingTargetAcks state.
 // Acceptable for this stage -- revisit with chrome.storage.session if
 // this needs to survive worker restarts before it ships for real.
