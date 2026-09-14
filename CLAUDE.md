@@ -2004,6 +2004,89 @@ resource sampling, not part of what makes an app a *different* app for
 flush-on-switch purposes, and including it would have made a bare pid
 change (same identity, same title) spuriously register as a switch.
 
+## Hover-detection feasibility spike (Windows)
+
+Same question as Mukil's macOS spike above: can UI Automation reliably
+enumerate Chrome's tab strip and the taskbar's buttons for a hover-stats
+popup, with real bounds + identifying info? **Verdict: viable for both.**
+Investigated with a throwaway `src/bin/uia_spike.rs` (COM `IUIAutomation`
+via the `windows` crate's existing `Win32_UI_Accessibility` bindings, no
+new dependency beyond a temporary `Win32_System_Com` feature flag for
+`CoCreateInstance`) — written, run against this machine's real Chrome and
+taskbar, then deleted; not part of the codebase.
+
+**The taskbar worked immediately, no surprises.** `FindWindowW`'s
+`Shell_TrayWnd` class → `IUIAutomation::ElementFromHandle` →
+`FindAll(TreeScope_Descendants, TrueCondition)`, filtered to
+`ControlType == UIA_ButtonControlTypeId`, returned every real pinned and
+running app's taskbar button with a usable `Name` (e.g. `"Visual Studio
+Code - 1 running window"`, `"Google Chrome - 1 running window pinned"`)
+and a real `BoundingRectangle`, in ~50-180ms for 39 real descendants.
+
+**Chrome's tab strip also works, and works well — once you're looking at
+the right window.** `ControlType == UIA_TabItemControlTypeId` returns one
+element per real open tab, each with a real title as `Name` and a real
+per-tab `BoundingRectangle` — no lazy-accessibility-tree activation step
+was needed (unlike a documented concern for some other automation tools
+against Chrome). Bonus, unplanned discovery: Chrome's own accessible tab
+name already appends `"- Memory usage - N MB"` for tabs it's flagged as
+using significant memory, and `"Discarded"`/`"Sleeping"` for backgrounded
+ones — Chrome is already surfacing something adjacent to a hover-stats
+idea itself, for free, in the same call.
+
+**A real complication, caught during testing, not by inspection**: a
+first pass returned *zero* tabs and looked like a genuine dead end —
+`FindWindowW(Chrome_WidgetWin_1)` only ever returns the *first* window of
+that class in Z-order, and Chrome creates several (popups, bubbles,
+every real browser window), so the one grabbed wasn't necessarily a real
+browser window with real tabs. Fixed by enumerating *all* visible,
+titled `Chrome_WidgetWin_1` windows via `EnumWindows` and trying each —
+real tabs then appeared correctly. **A second, more durable complication
+surfaced by that fix**: `Chrome_WidgetWin_1` is not unique to Chrome at
+all — Edge (also Chromium) and several Electron-based apps already
+running on this machine (VS Code, Spotify, Claude's desktop app) *also*
+register top-level windows under this exact class name, since it's
+Chromium's own internal default widget class, not something specific to
+the Chrome browser. Walking one of those non-browser windows for
+`TabItem` elements just harmlessly returns zero matches (verified — VS
+Code, Spotify, and Claude all correctly returned nothing), so this isn't
+a correctness bug, but a real implementation must still gate on the
+window's owning process (`is_browser_exe`/`BROWSER_EXE_NAMES`,
+already built for the tab-title signal, see above) *before* attempting a
+tab-strip walk — both to avoid wasted work (Spotify's full tree was 1680
+descendants, 484ms, for a window that was never going to have tabs) and
+because class name alone provably cannot distinguish "real Chrome
+window" from "some other Chromium-based app's window."
+
+**Permission reality: none needed, no story to build here at all.**
+Unlike the macOS spike's `AXIsProcessTrusted()` requirement (a real,
+user-facing Accessibility grant tied to the exact calling binary), this
+ran as a completely ordinary, unelevated process — no manifest change,
+no consent dialog, no per-binary trust list. UI Automation on Windows is
+available to any process by default for reading another app's UI (the
+same reason screen readers need no special install-time permission
+either).
+
+**Brittleness across a future Chrome update** can't be tested directly
+from a single installed version — but `UIA_TabItemControlTypeId` is a
+documented core UIA control pattern real assistive technology has relied
+on for years, and the search here matches by control type + owning
+process, not a fixed tree path or index, which is the same resilience
+approach the macOS spike converged on independently.
+
+**Verified live against real, currently-running windows** — not a
+synthetic test: a real multi-tab Chrome window (20 real tabs, several
+showing Chrome's own live memory annotations), a second real Chrome
+window, a real Edge window (confirming Edge shares this same approach),
+and three real non-browser Chromium-based apps correctly returning zero
+false positives.
+
+**Not done here, correctly out of scope, same as the macOS spike**: the
+overlay window itself — separate, later, likely the founder's own UI
+track (Tauri can build an always-on-top borderless window cross-platform
+with no native code; only the hover-detection this spike covers needed
+native calls).
+
 ## The macOS app sensor
 
 `app/src-tauri/src/app_sensor_macos.rs` (macOS-only,
