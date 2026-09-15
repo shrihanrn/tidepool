@@ -1696,12 +1696,37 @@ resource cost's engine-side half, dock-clustering decision logic and
 naming, per-tab time-share, and the dead-group/dead-tab weekly digest
 (previously top of this list) are all done — see above.
 
-1. **§8.1 resource cost, the remaining sensor-side half** — genuinely
-   blocked, not just deprioritized: neither sensor calls any OS
-   process-info API yet, and that capability isn't in either
-   cofounder's current task list. Not an engine-track task once picked
-   up — `resource_cost.py`'s `resource_sample` message contract is
-   ready to receive it. Parked until a sensor track takes it on.
+1. **A new, small bridge message to fix a confirmed, systemic gap in
+   §8.1 resource sampling — genuinely engine-track work, not sensor
+   work, and worth prioritizing.** §8.1's sensor-side half is done now
+   on both platforms (Saarang's `app_sensor.rs`, Mukil's
+   `app_sensor_macos.rs`, both verified live) — but both independently
+   hit, and documented, the identical structural gap: a target's
+   `target_id` is only ever learned from a *completed* dwell's ack
+   (`handle_event`'s response to a real `focus`/`idle` event), so an app
+   that's been continuously focused since the sensor started — no
+   switch, no idle, no lock in between — never gets its `target_id`
+   learned, and can never be resource-sampled no matter how long it
+   stays focused. This is exactly the case someone would most want
+   memory data for (leaving one app, e.g. an IDE or a browser, focused
+   for hours), not an edge case. The same root cause almost certainly
+   affects `extension/background.js`'s `tabTargetIds` too, for the same
+   reason — a tab focused continuously since a service-worker restart
+   never gets re-acked either. Two independent sensor implementations
+   hitting and documenting the same gap is a real signal this belongs
+   here, not as a third independent per-sensor workaround (which would
+   be duplicative and could drift inconsistent across three codebases).
+   **Concrete proposed shape, not prescriptive**: a lightweight
+   `resolve_target` message — takes a bare `target` descriptor (same
+   shape `handle_event`'s `target` field already takes), calls the
+   existing `_resolve_target`/`db.upsert_target` path to find-or-create
+   the target row and return its id, but — unlike `handle_event` —
+   inserts no `events` row and touches no scoring/graph/session state at
+   all. Purely "give me this identity's id if it exists, or create it,"
+   decoupled from "a dwell happened." Each sensor would call this once
+   per currently-tracked-but-unresolved identity per sample tick (cheap
+   and infrequent, same cadence as the sampling tick itself), not on
+   every observation.
 2. **The empty-group question, downgraded but not fully closed** — Lane
    2's `organize_plan` execution (see "Extension-side execution" below)
    resolved the user-facing half: Chrome has no concept of an empty tab
