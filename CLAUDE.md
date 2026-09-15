@@ -2223,6 +2223,45 @@ reorder_taskbar_manual_verification -- --ignored --nocapture` passed
 clean, both the swap and the restore individually confirmed by
 `reorder_taskbar`'s own drag-verify-retry loop, not assumed.
 
+**A real, reproducible bug found later, from running the full live test
+suite in sequence rather than each test in isolation — not caught by
+any single test passing on its own.** Running every `#[ignore]`d live
+test back-to-back (as a "make sure nothing regressed across all three
+Windows Actions tasks" sweep, after app-relaunch-by-identity shipped)
+reliably failed `swaps_two_adjacent_pinned_uwp_apps_and_restores_them`
+with "did not visibly take effect after 3 attempts" — reproducible
+twice in a row in that exact sequence, but passing clean every time when
+run alone. The trigger: immediately preceding it in the sequence,
+`relaunches_calculator_by_aumid` opens and then closes a real Calculator
+window, whose taskbar icon appearing and disappearing shifts every
+button to its right — real, ordinary taskbar layout churn, exactly the
+kind of thing `reorder_taskbar` needs to tolerate happening around it in
+real use, not a test-harness artifact. First checked whether the failed
+test had corrupted anything: it hadn't (a fresh read confirmed Store and
+myHP were still in their original, pre-test order) — the failure was an
+honest "couldn't do it" report, not silent damage.
+
+**Root cause: the retry loop reused the same screen coordinates across
+all `MAX_DRAG_RETRIES` attempts instead of re-reading them fresh each
+time.** `from`/`to` were computed once per swap, before the retry loop,
+from a single `enumerate_taskbar_buttons` call — if the taskbar's layout
+shifted between that read and a later retry (exactly what Calculator's
+icon churn does), every retry dragged to the same now-stale coordinates
+and failed identically, all three times, since nothing about a "retry"
+was actually different from the attempt that had already failed. Fixed
+by re-resolving both endpoints' current positions immediately before
+every individual drag, not just re-checking the *result* fresh
+afterward (the result-checking half was already correct — this was
+purely an input-staleness bug on the other side of the same loop).
+Verified: reran the exact failing sequence twice in a row afterward,
+both times all 6 live tests (this one plus graceful-quit's two and
+app-relaunch's two) passed clean — the fix held under the same real
+interference that broke it before, not just in isolation. Worth keeping
+in mind for any future testing here: a function whose live tests each
+pass individually can still have a real bug that only shows up under
+back-to-back, sequential live runs — run the whole suite together
+occasionally, not just one test at a time.
+
 **A real, honest difference from `reorder_dock`'s guarantee, stated
 rather than silently assumed away**: because this drags real icons past
 each other on a real, physical timeline instead of rewriting a data

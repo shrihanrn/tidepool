@@ -1315,26 +1315,41 @@ pub fn reorder_taskbar(desired_order: &[String]) -> Result<(), String> {
     let max_total_swaps = desired_order.len().saturating_mul(desired_order.len());
     let mut swaps_performed = 0usize;
 
-    loop {
-        let current = enumerate_taskbar_buttons(&automation)?;
+    // Where a matched button's app_id sits in desired_order -- the
+    // target relative order to sort the matched subsequence into.
+    let target_index_of = |app_id: &str| -> usize {
+        desired_order.iter().position(|d| taskbar_identity_matches(d, app_id)).unwrap_or(usize::MAX)
+    };
+
+    // Finds the first out-of-order adjacent pair in the *current live*
+    // matched subsequence, by identity only -- deliberately re-read from
+    // scratch every time this is called (on the first attempt of each
+    // swap, and again before every retry), never reused across a retry.
+    // A first version of this function computed `from`/`to` screen
+    // coordinates once per swap and reused them across all
+    // `MAX_DRAG_RETRIES` attempts -- a real, live, reproducible bug: if
+    // the taskbar's layout shifts mid-operation (confirmed live by
+    // running this immediately after a test that opens and closes
+    // Calculator, whose icon appearing/disappearing shifts every
+    // button to its right), every retry dragged to the same now-stale
+    // coordinates and failed identically, all three times, since
+    // nothing about the retry was actually different from the attempt
+    // that already failed. Re-resolving positions fresh before each
+    // individual drag (not just checking the *result* fresh) is the fix.
+    let find_out_of_order_pair = |automation: &IUIAutomation| -> Result<Option<(String, String)>, String> {
+        let current = enumerate_taskbar_buttons(automation)?;
         let matched: Vec<&TaskbarButton> =
             current.iter().filter(|b| desired_order.iter().any(|d| taskbar_identity_matches(d, &b.app_id))).collect();
-
-        // Where each matched button's app_id sits in desired_order --
-        // this is the target relative order to sort `matched` into.
-        let target_index_of = |app_id: &str| -> usize {
-            desired_order.iter().position(|d| taskbar_identity_matches(d, app_id)).unwrap_or(usize::MAX)
-        };
-
-        let mut out_of_order_pair = None;
         for w in matched.windows(2) {
             if target_index_of(&w[0].app_id) > target_index_of(&w[1].app_id) {
-                out_of_order_pair = Some((w[0].app_id.clone(), w[1].app_id.clone(), w[0].center, w[1].center));
-                break;
+                return Ok(Some((w[0].app_id.clone(), w[1].app_id.clone())));
             }
         }
+        Ok(None)
+    };
 
-        let Some((id_a, id_b, from, to)) = out_of_order_pair else {
+    loop {
+        let Some((id_a, id_b)) = find_out_of_order_pair(&automation)? else {
             return Ok(()); // already in the desired relative order
         };
 
@@ -1349,9 +1364,20 @@ pub fn reorder_taskbar(desired_order: &[String]) -> Result<(), String> {
         // after it) to id_b's position should leave id_a to the right of
         // id_b once it lands -- that's the one, specific outcome that
         // counts as this particular drag having actually taken effect.
+        // Both endpoints are re-resolved fresh on every attempt (see
+        // `find_out_of_order_pair`'s doc comment above for why that
+        // matters), not just the pass/fail check.
         let mut confirmed = false;
         for _ in 0..MAX_DRAG_RETRIES {
-            drag(from, to);
+            let current = enumerate_taskbar_buttons(&automation)?;
+            let (Some(a_btn), Some(b_btn)) =
+                (current.iter().find(|b| b.app_id == id_a), current.iter().find(|b| b.app_id == id_b))
+            else {
+                // One of the two vanished from the taskbar entirely
+                // between attempts (app closed) -- nothing left to drag.
+                break;
+            };
+            drag(a_btn.center, b_btn.center);
             swaps_performed += 1;
             let after = enumerate_taskbar_buttons(&automation)?;
             let index_of = |id: &str| after.iter().position(|b| b.app_id == id);
