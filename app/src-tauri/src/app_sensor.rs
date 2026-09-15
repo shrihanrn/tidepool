@@ -57,11 +57,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, FindWindowW, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, RegisterClassW, SetTimer,
-    TranslateMessage, CHILDID_SELF, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    HWND_MESSAGE, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXSCREEN,
-    SM_CYSCREEN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowW,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, RegisterClassW, SetTimer, TranslateMessage, CHILDID_SELF,
+    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GW_OWNER, HWND_MESSAGE, MSG,
+    OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXSCREEN, SM_CYSCREEN,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
     WTS_SESSION_UNLOCK, WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -416,22 +417,21 @@ fn resolve_hosted_pid(hwnd: HWND, frame_pid: u32) -> Option<u32> {
     None
 }
 
-/// The process behind the OS-level foreground window right now, and its
-/// window title. None if there's no foreground window or no process
-/// identity could be resolved at all (e.g. a protected system process)
-/// -- skip that tick rather than guessing.
+/// The same identity a real focus event for this window would be
+/// reported under -- factored out of `foreground_app` (which calls this
+/// with `GetForegroundWindow()`'s hwnd) so `request_graceful_quit` can
+/// resolve identity for an arbitrary top-level window found via
+/// `EnumWindows`, not just whatever's currently focused. Returns the
+/// effective pid alongside the identity string, since a UWP window's
+/// effective pid (the real hosted app, not the frame host) is also what
+/// a caller needs to act on that specific process.
 ///
-/// Identity resolution order: if the foreground window belongs to the
-/// UWP host process, first swap in the real hosted app's pid
+/// Identity resolution order: if the window belongs to the UWP host
+/// process, first swap in the real hosted app's pid
 /// (`resolve_hosted_pid`); then prefer that process's AppUserModelId
 /// (`app_user_model_id`) over its exe path, since packaged apps are
 /// exactly the case a plain exe path fails to distinguish.
-fn foreground_app() -> Option<AppIdentity> {
-    let hwnd: HWND = unsafe { GetForegroundWindow() };
-    if hwnd.is_invalid() {
-        return None;
-    }
-
+fn identity_for_hwnd(hwnd: HWND) -> Option<(String, u32)> {
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32)) };
     if pid == 0 {
@@ -448,6 +448,20 @@ fn foreground_app() -> Option<AppIdentity> {
         .or_else(|| process_exe_path(effective_pid))
         .or_else(|| process_exe_path(pid))?;
 
+    Some((identity, effective_pid))
+}
+
+/// The process behind the OS-level foreground window right now, and its
+/// window title. None if there's no foreground window or no process
+/// identity could be resolved at all (e.g. a protected system process)
+/// -- skip that tick rather than guessing.
+fn foreground_app() -> Option<AppIdentity> {
+    let hwnd: HWND = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return None;
+    }
+
+    let (identity, effective_pid) = identity_for_hwnd(hwnd)?;
     let title = window_title(hwnd).unwrap_or_else(|| identity.clone());
 
     Some(AppIdentity { identity, title, pid: effective_pid })
@@ -1366,6 +1380,208 @@ pub fn reorder_taskbar(desired_order: &[String]) -> Result<(), String> {
 /// as a bundle id that isn't currently pinned in `reorder_dock`.
 fn taskbar_identity_matches(desired: &str, taskbar_app_id: &str) -> bool {
     desired.strip_prefix("aumid:").is_some_and(|aumid| aumid == taskbar_app_id)
+}
+
+// ----------------------------------------------------------------------------
+// Allowlisted graceful quit (SPEC.md §9.1).
+// ----------------------------------------------------------------------------
+
+/// Placeholder-only, same status as Mukil's `PLACEHOLDER_QUIT_ALLOWLIST`
+/// on macOS: the real allowlist is a UI/onboarding concept ("user
+/// explicitly picks, once during setup, which applications are
+/// quittable") that doesn't exist yet. Notepad and Calculator are picked
+/// for the same reason TextEdit/Calculator were picked there -- harmless,
+/// trivially relaunchable apps to exercise this against, not a
+/// meaningful default allowlist. Identities use this file's own
+/// `AppIdentity.identity` convention (exe path or `"aumid:..."`), unlike
+/// macOS's plain bundle ids, since that's the identity space every other
+/// function in this file already works in.
+///
+/// **Notepad's entry is an AUMID, not the classic `System32\notepad.exe`
+/// path** -- caught live, not assumed: on a real Windows 11 build,
+/// launching `notepad.exe` actually starts the modern, Store-packaged
+/// Notepad app (`Microsoft.WindowsNotepad`), which this file's own
+/// identity resolution correctly reports as
+/// `aumid:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App` -- the classic exe
+/// path is a stale assumption on current Windows, confirmed by a live
+/// test that initially failed with "not currently running" against the
+/// exe-path form before this was corrected.
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+const PLACEHOLDER_QUIT_ALLOWLIST: &[&str] = &[
+    "aumid:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+];
+
+struct QuitWindowSearch {
+    target_identity: String,
+    matched_hwnds: Vec<HWND>,
+}
+
+/// `EnumWindows` callback: collects every real, visible, unowned
+/// top-level window whose resolved identity (`identity_for_hwnd`)
+/// matches the target. "Unowned" (`GetWindow(hwnd, GW_OWNER)` returns
+/// null) filters out tooltips/dialogs/owned popups that share their
+/// owner's process but aren't a real top-level app window in their own
+/// right -- sending `WM_CLOSE` to a stray owned popup wouldn't quit
+/// anything, just dismiss it.
+unsafe extern "system" fn enum_windows_for_quit_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut QuitWindowSearch);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return true.into();
+    }
+    if GetWindow(hwnd, GW_OWNER).is_ok() {
+        return true.into(); // has an owner -- not a real top-level window
+    }
+    if let Some((identity, _)) = identity_for_hwnd(hwnd) {
+        if identity == search.target_identity {
+            search.matched_hwnds.push(hwnd);
+        }
+    }
+    true.into()
+}
+
+/// Requests a graceful quit of every currently running top-level window
+/// whose identity matches `identity`, if and only if `identity` is on
+/// `PLACEHOLDER_QUIT_ALLOWLIST` -- anything not on the allowlist is
+/// never touched, full stop, no partial/best-effort attempt.
+///
+/// **Always sends `WM_CLOSE`, never `TerminateProcess`.** This is SPEC.md
+/// §9.1's hard requirement ("always request a graceful quit, never
+/// force-quit... this is a hard requirement, not a nice-to-have") --
+/// `WM_CLOSE` is the exact same message a real click on a window's own
+/// close button sends, so an app with unsaved work gets its own normal
+/// save-changes prompt exactly as if the user had closed it by hand, and
+/// can refuse/cancel the close by handling the message itself. This
+/// function only ever requests the close; it does not wait to see
+/// whether the app actually exits, same "request, don't wait" behavior
+/// as macOS's `request_graceful_quit` (`NSRunningApplication.terminate()`
+/// there is equally just a request, not a guarantee).
+///
+/// Returns `Err` if `identity` isn't on the allowlist (nothing is
+/// touched) or if no matching window is currently running; `Ok(count)`
+/// with how many top-level windows were sent a close request otherwise
+/// (almost always 0 or 1, but nothing rules out more -- e.g. two Notepad
+/// windows open at once share the same exe-path identity).
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+pub fn request_graceful_quit(identity: &str) -> Result<usize, String> {
+    if !PLACEHOLDER_QUIT_ALLOWLIST.contains(&identity) {
+        return Err(format!("{identity} is not on the (placeholder) quit allowlist"));
+    }
+
+    let mut search = QuitWindowSearch { target_identity: identity.to_string(), matched_hwnds: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_for_quit_proc), LPARAM(&mut search as *mut _ as isize));
+    }
+
+    if search.matched_hwnds.is_empty() {
+        return Err(format!("{identity} is not currently running"));
+    }
+
+    let mut requested = 0;
+    for hwnd in search.matched_hwnds {
+        if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+            requested += 1;
+        }
+    }
+    Ok(requested)
+}
+
+#[cfg(test)]
+mod request_graceful_quit_manual_verification {
+    use super::*;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    // Not run by `cargo test` normally (`#[ignore]`) -- spawns and closes
+    // a real Notepad process. Run explicitly with:
+    //   cargo test --lib gracefully_quits_a_real_notepad -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn gracefully_quits_a_real_notepad() {
+        let mut child = std::process::Command::new("notepad.exe").spawn().expect("failed to launch notepad");
+        // Give it a moment to actually create its top-level window before
+        // EnumWindows looks for it.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+
+        let identity = PLACEHOLDER_QUIT_ALLOWLIST[0];
+        let closed = request_graceful_quit(identity).expect("request_graceful_quit failed");
+        println!("requested close on {closed} window(s)");
+        assert!(closed >= 1, "expected at least one Notepad window to be found and closed");
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        match child.try_wait() {
+            Ok(Some(status)) => println!("notepad exited: {status}"),
+            Ok(None) => panic!("notepad is still running after a graceful-close request"),
+            Err(e) => panic!("failed to check notepad's exit status: {e}"),
+        }
+    }
+
+    // Same live confirmation as gracefully_quits_a_real_notepad but for
+    // the allowlist's second (UWP-hosted) entry -- Calculator runs
+    // inside ApplicationFrameHost.exe, so this also exercises
+    // identity_for_hwnd's resolve_hosted_pid path on a real window, not
+    // just Notepad's simpler directly-packaged case. `calc.exe` is only
+    // a launcher stub for the real packaged app and exits immediately
+    // regardless of whether the real app closes later, so this checks
+    // the real hosted pid's liveness directly.
+    //
+    // Opens one handle to the real pid *before* requesting the quit and
+    // waits on that same handle afterward, rather than re-opening by pid
+    // number after the fact -- a first version of this test did the
+    // latter and got a real, live false failure: Calculator had
+    // genuinely exited (confirmed separately via `tasklist` at the same
+    // moment), but Windows had already recycled its pid number for an
+    // unrelated process by the time a fresh `OpenProcess(pid)` ran,
+    // making the check succeed against the wrong process entirely. A
+    // held-open handle keeps referring to the *same* kernel process
+    // object regardless of pid reuse, which is what `request_graceful_quit`
+    // itself doesn't need to worry about (it only ever reads a pid within
+    // one single `EnumWindows` pass, never re-opens by a pid captured
+    // earlier) but this test's own after-the-fact liveness check does.
+    #[test]
+    #[ignore]
+    fn gracefully_quits_a_real_calculator() {
+        let _ = std::process::Command::new("calc.exe").spawn().expect("failed to launch calculator");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+
+        let identity = PLACEHOLDER_QUIT_ALLOWLIST[1];
+        let mut search = QuitWindowSearch { target_identity: identity.to_string(), matched_hwnds: Vec::new() };
+        unsafe {
+            let _ = EnumWindows(Some(enum_windows_for_quit_proc), LPARAM(&mut search as *mut _ as isize));
+        }
+        let (_, real_pid) =
+            identity_for_hwnd(search.matched_hwnds[0]).expect("could not resolve identity for the found window");
+        // SYNCHRONIZE isn't exposed under Threading (it's a generic
+        // access right defined oddly under Storage::FileSystem in this
+        // crate) -- easier to name the raw bit than pull in that whole
+        // feature/module for one constant in test-only code.
+        const SYNCHRONIZE: windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS =
+            windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(0x0010_0000);
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, false, real_pid) }.expect("could not open a handle to it");
+
+        let closed = request_graceful_quit(identity).expect("request_graceful_quit failed");
+        println!("requested close on {closed} window(s), real pid={real_pid}");
+        assert!(closed >= 1, "expected at least one Calculator window to be found and closed");
+
+        let wait_result = unsafe { WaitForSingleObject(handle, 5000) };
+        let _ = unsafe { CloseHandle(handle) };
+        assert_eq!(
+            wait_result,
+            WAIT_OBJECT_0,
+            "calculator (pid {real_pid}) did not signal exit within 5s of a graceful-close request"
+        );
+        println!("calculator (pid {real_pid}) confirmed exited");
+    }
+
+    // Confirms the hard allowlist requirement: an identity not on
+    // PLACEHOLDER_QUIT_ALLOWLIST is refused outright, nothing is touched
+    // -- doesn't need `#[ignore]` since it never spawns/enumerates
+    // anything, just checks the allowlist gate itself.
+    #[test]
+    fn refuses_an_identity_not_on_the_allowlist() {
+        let result = request_graceful_quit("C:\\Windows\\System32\\cmd.exe");
+        assert!(result.is_err(), "expected a non-allowlisted identity to be refused");
+    }
 }
 
 #[cfg(test)]

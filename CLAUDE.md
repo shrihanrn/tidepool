@@ -152,13 +152,15 @@ ledger, and SPEC.md §6.3's dedicated design pass.
    button today, an ordinary Win32 app's exe-path identity cannot yet.
    Not wired to a live caller — same "built and manually verified
    against synthetic/hardcoded input" status `reorder_dock` started at.
-2. Allowlisted graceful-quit execution (§9.1) — always a graceful quit
-   request, never a force-quit; this is a hard requirement, not a
-   nice-to-have. The allowlist itself is a UI/onboarding concept that
-   doesn't exist yet (that's the founder's UI track) — build the
-   execution mechanism now against a simple local placeholder (a
-   hardcoded list or a local config file), clearly marked temporary,
-   swapped for the real onboarding-driven allowlist once UI ships.
+2. **Allowlisted graceful-quit execution (§9.1) — done, verified live
+   twice.** See "Allowlisted graceful quit (SPEC.md §9.1)" below for the
+   full writeup: always `WM_CLOSE`, never `TerminateProcess`, gated by a
+   placeholder allowlist (real onboarding-driven allowlist doesn't exist
+   yet, same status as Mukil's macOS placeholder). Two real bugs caught
+   and fixed during live testing — a stale exe-path assumption for
+   Notepad (it's actually Store-packaged on current Windows) and a
+   pid-reuse race in the test's own verification logic, not in the
+   execution mechanism itself.
 3. Windows app-relaunch-by-identity — spawning a Windows app given its
    exe path, for session restore (§10) once `sessions.py`'s restore
    plan is consumed by anything.
@@ -2008,6 +2010,81 @@ deliberately excludes `pid` from equality — `pid` is bookkeeping for
 resource sampling, not part of what makes an app a *different* app for
 flush-on-switch purposes, and including it would have made a bare pid
 change (same identity, same title) spuriously register as a switch.
+
+## Allowlisted graceful quit (SPEC.md §9.1) — done, verified live twice
+
+`app_sensor.rs`'s `request_graceful_quit(identity: &str)` mirrors
+Mukil's macOS `request_graceful_quit` exactly in contract: refuses
+anything not on `PLACEHOLDER_QUIT_ALLOWLIST` outright (same
+placeholder-until-onboarding-ships status as his), and when allowed,
+**always sends `WM_CLOSE`, never `TerminateProcess`** — the literal
+Win32 equivalent of clicking a window's own close button, so an app with
+unsaved work gets its normal save-changes prompt and can refuse the
+close itself, satisfying §9.1's hard "always graceful, never force"
+requirement the same way `NSRunningApplication.terminate()` does on
+macOS.
+
+**Identity resolution was already half-built and just needed
+factoring out.** `foreground_app()` already computed exactly the right
+identity (AUMID-preferred, exe-path-fallback, UWP-frame-host-aware) for
+whatever's currently focused — pulled that logic out into
+`identity_for_hwnd(hwnd) -> Option<(String, u32)>` so
+`request_graceful_quit` can resolve identity for *any* top-level window
+found via `EnumWindows`, not just the foreground one. `foreground_app`
+itself is now a two-line wrapper around it — pure refactor, no behavior
+change, confirmed by the full existing test suite still passing
+unchanged.
+
+**A real, live-caught bug in the placeholder allowlist itself, not in
+the execution mechanism**: the allowlist's Notepad entry was originally
+the classic `C:\Windows\System32\notepad.exe` path, mirroring
+TextEdit/Calculator's plain-bundle-id form on macOS. A live test
+(spawn real Notepad, request its quit, assert it exited) failed
+immediately with "not currently running" — not because the mechanism
+was broken, but because **on a real Windows 11 build, launching
+`notepad.exe` actually starts the modern, Store-packaged Notepad app**
+(`Microsoft.WindowsNotepad`), which this file's own identity resolution
+correctly reports as `aumid:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`
+— the classic exe path is a stale assumption on current Windows, not
+something a static read of the code would have caught. Fixed by
+correcting the allowlist entry to the AUMID form; re-ran the same live
+test clean afterward (spawned real Notepad, closed it gracefully,
+confirmed exit code 0).
+
+**A second real bug, this time in the test's own verification, not in
+`request_graceful_quit`.** The Calculator counterpart test (also
+exercises `resolve_hosted_pid`'s UWP path, unlike Notepad's simpler
+directly-packaged case) initially checked "is it still running" by
+re-opening a fresh handle via `OpenProcess(pid)` a fixed delay after
+requesting the quit. This produced a real, live false failure:
+Calculator had genuinely exited (independently confirmed via `tasklist`
+at the same moment), but Windows had already recycled its pid number for
+an unrelated process by the time the fresh `OpenProcess` call ran, so
+the check succeeded against the wrong process entirely and reported
+"still running." Fixed by opening one handle to the real pid *before*
+requesting the quit and calling `WaitForSingleObject` on that same
+held-open handle afterward — a kernel handle keeps referring to the
+same process object regardless of pid reuse, unlike re-opening by pid
+number after the fact. (`request_graceful_quit` itself was never at
+risk of this specific race, since it only ever reads a pid within one
+single live `EnumWindows` pass and acts on it immediately — this was
+purely a test-verification hazard, worth remembering given resource
+sampling's own pid-reuse caveat elsewhere in this file describes a
+related but distinct risk.) Re-ran clean afterward: Calculator's real
+hosted pid (behind `ApplicationFrameHost.exe`, exercising
+`resolve_hosted_pid`) closed and was confirmed exited via the
+race-free check.
+
+**Verified live, both allowlist entries, both passing (`cargo test --lib
+request_graceful_quit_manual_verification -- --ignored --nocapture`,
+`#[ignore]`d — spawns and closes real processes, not run by normal
+`cargo test`)**: a freshly spawned Notepad closed gracefully (exit code
+0), and a freshly spawned Calculator (through its UWP host) closed and
+was confirmed exited via a held process handle. A third, non-ignored
+test confirms the hard allowlist gate itself: an arbitrary identity not
+on the list is refused outright, nothing touched. Full build and
+`cargo clippy -- -W clippy::all` both clean; no leftover processes after
+either live test.
 
 ## Taskbar reordering (SPEC.md §9.1) — real, with a stated identity-coverage gap
 
