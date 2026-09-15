@@ -142,11 +142,16 @@ ledger, and SPEC.md §6.3's dedicated design pass.
 
 **Saarang (Windows), after current calibration work — Rust/Win32,
 `app_sensor.rs`/`lib.rs`, no extension dependency:**
-1. Taskbar reordering execution (§9.1) — reversible, same decay-based
-   sort as tab groups, manually-positioned items are Tier 0 and never
-   auto-moved. Can be built and tested against synthetic/hardcoded
-   ordering input first, independent of the engine — wire it to the
-   real `dock_order` field once that lands.
+1. **Taskbar reordering execution (§9.1) — done, verified live, with a
+   stated identity-coverage gap.** See "Taskbar reordering (SPEC.md
+   §9.1)" below for the full writeup: built on UI Automation +
+   synthesized mouse drags (the registry-edit approach macOS's
+   `reorder_dock` uses has no safe Windows equivalent — investigated and
+   abandoned, see below) with per-drag verify-and-retry; only
+   `"aumid:..."` (UWP) identities can be matched against a real taskbar
+   button today, an ordinary Win32 app's exe-path identity cannot yet.
+   Not wired to a live caller — same "built and manually verified
+   against synthetic/hardcoded input" status `reorder_dock` started at.
 2. Allowlisted graceful-quit execution (§9.1) — always a graceful quit
    request, never a force-quit; this is a hard requirement, not a
    nice-to-have. The allowlist itself is a UI/onboarding concept that
@@ -2003,6 +2008,110 @@ deliberately excludes `pid` from equality — `pid` is bookkeeping for
 resource sampling, not part of what makes an app a *different* app for
 flush-on-switch purposes, and including it would have made a bare pid
 change (same identity, same title) spuriously register as a switch.
+
+## Taskbar reordering (SPEC.md §9.1) — real, with a stated identity-coverage gap
+
+`app_sensor.rs`'s `reorder_taskbar(desired_order: &[String])` is the
+Windows execution side of §9.1's "fully reversible, same decay-based
+sort as tab groups" requirement — the engine's own `dock_order` (already
+done, see "Current status") is ready to feed it, but nothing calls this
+function yet, same "built and manually verified against
+synthetic/hardcoded input, no live caller wired in" status Mukil's
+`reorder_dock` started at.
+
+**The macOS approach (edit `com.apple.dock.plist` directly) does not
+have a safe Windows equivalent, investigated and abandoned before
+writing any production code.** The closest analog, the registry value at
+`HKCU\...\Explorer\Taskband\Favorites`, was probed with a throwaway spike
+(not part of the codebase): it's an undocumented binary blob, and unlike
+the mac plist (a decade of precedent from tools like `dockutil`), the
+first bytes here don't parse as a valid shell-item-list size header the
+way a naive port of the mac approach assumes — the buffer's raw bytes
+show embedded strings/markers consistent with a materially more complex,
+Windows-version-dependent structure. Reverse-engineering it correctly
+enough to safely rewrite would be a real, open-ended task, and guessing
+wrong means writing a corrupted value back to the user's actual live
+pinned taskbar — a meaningfully worse failure mode than the mac case
+(recoverable there, not obviously here). Decided not to pursue this
+further rather than gamble on it; reported the finding plainly rather
+than quietly forcing a guess into place.
+
+**What's built instead: UI Automation to locate real taskbar buttons
+(the same mechanism already proven in the hover-detection spike below)
+plus `SendInput` to synthesize the same mouse drag a real user performs
+to reorder an icon by hand** — there's no reorder API either, but this
+never touches an undocumented data format. A second live spike (also
+throwaway) surfaced a real, load-bearing problem before any production
+code was written: **the first synthesized drag attempt silently failed
+to register as a drag at all** — no error, order unchanged — and a
+naive fire-and-forget implementation's own "verify, then restore"
+logic mistook that non-event for success, then performed what it
+thought was a restore drag but was actually the *first real* silent
+swap, leaving the real taskbar changed. Caught immediately from the
+printed diagnostic output and manually corrected with one more drag,
+confirmed via a fresh UI Automation read. This is why `reorder_taskbar`
+verifies every single drag against a fresh UI Automation read and
+retries up to `MAX_DRAG_RETRIES` (3) before giving up, rather than
+trusting a drag "must have" worked — the fully-reversible guarantee is
+only real if the function actually knows what state it's in after every
+step, not just what it expects.
+
+**Algorithm: bubble-sort via adjacent swaps within the matched
+subsequence, never a multi-slot drag.** Only an adjacent-icon drag has
+ever been verified live; a drag spanning several intervening icons in
+one motion is a different, untested physical action (unclear whether
+Windows would insert-and-shift the same way tab reordering does, or
+behave some other way), so `reorder_taskbar` deliberately only ever
+performs the one primitive confirmed to work, repeated as many times as
+needed, with a bounded total-swap ceiling so an unexpectedly
+inconsistent state can't spin forever. Verified live end-to-end: a real
+test (`reorder_taskbar_manual_verification`, `#[ignore]`d — manipulates
+the real taskbar, not run by normal `cargo test`) captured this
+machine's actual pinned order for two real UWP apps (Store, myHP),
+swapped them, confirmed the swap via a fresh read, then restored the
+original captured order — `cargo test --lib
+reorder_taskbar_manual_verification -- --ignored --nocapture` passed
+clean, both the swap and the restore individually confirmed by
+`reorder_taskbar`'s own drag-verify-retry loop, not assumed.
+
+**A real, honest difference from `reorder_dock`'s guarantee, stated
+rather than silently assumed away**: because this drags real icons past
+each other on a real, physical timeline instead of rewriting a data
+structure atomically, an untouched icon sitting *between* two reordered
+icons gets bumped by one slot as a side effect of the drag passing over
+it — its position relative to *other* untouched icons is preserved, but
+its exact absolute slot isn't guaranteed. Not expected to matter in
+practice since `ordering.compute_dock_order` already keeps Tier 0 apps
+as a contiguous block ahead of everything reorderable (so the
+interspersed case this describes shouldn't arise from real `dock_order`
+output) — but it's a real property of this mechanism, not present in the
+mac version, and worth knowing if it ever does show up.
+
+**A real, stated identity-coverage gap: only `"aumid:..."`-style
+identities (UWP apps) can be matched against a real taskbar button
+today — an ordinary Win32 app's exe-path identity cannot, yet.** Each
+taskbar button's UI Automation `AutomationId` takes the literal form
+`"Appid: <value>"` on this Windows 11 build, where `<value>` is the same
+AppUserModelID Windows uses for taskbar grouping — confirmed live
+(Calculator's button showed `Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`,
+matching `AppIdentity.identity`'s own `"aumid:"` value for the same app
+exactly). For an ordinary Win32 app this `<value>` is a *different*
+string than the exe path `AppIdentity.identity` stores for it — Chrome's
+button showed `"Chrome"`, Edge's showed `"MSEdge"`, neither resembling a
+path. Tried bridging this with the public, documented
+`SHGetPropertyStoreForWindow`/`PKEY_AppUserModel_ID` API against a live
+window directly (a third throwaway spike): it correctly reproduced
+`"Chrome"`/`"MSEdge"`/Calculator's AUMID, but **came back empty for
+Visual Studio Code**, even though VS Code's own taskbar button plainly
+showed `"Microsoft.VisualStudioCode"` via UI Automation — so a live
+window's own property store is not a reliable stand-in for what the
+taskbar actually displays, for every app. Bridging exe-path identities
+to this function's `app_id` space is a real, still-open task, not solved
+here and not safe to assume solved by that one API call alone; until
+it's built, a `dock_order` entry for an ordinary Win32 app simply won't
+be found among real buttons and is silently skipped, the same
+permissive "not currently present" handling `reorder_dock` already uses
+for a bundle id that isn't pinned.
 
 ## Hover-detection feasibility spike (Windows)
 

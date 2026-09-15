@@ -67,6 +67,14 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     # GetProcessMemoryInfo, for real per-app resource sampling (SPEC.md §8.1).
     "Win32_System_ProcessStatus",
+    # Taskbar reordering (SPEC.md §9.1): IUIAutomation (COM) to locate real
+    # taskbar buttons and read their AppUserModelID, and SendInput to
+    # simulate the same mouse drag a real user performs to reorder them --
+    # there is no public reorder API, and the backing registry format
+    # (Taskband\Favorites) turned out to be an undocumented, non-trivial
+    # binary structure not safe to reverse-engineer blind (see app_sensor.rs).
+    "Win32_System_Com",
+    "Win32_System_Variant",
 ] }
 
 # macOS application focus/idle sensor (SPEC.md §9.1). objc2 + block2 are

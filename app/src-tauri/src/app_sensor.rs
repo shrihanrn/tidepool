@@ -37,6 +37,7 @@ use windows::Win32::Foundation::{
     CloseHandle, FILETIME, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -46,14 +47,22 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_VM_READ,
 };
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, SetWinEventHook, TreeScope_Descendants, UnhookWinEvent,
+    HWINEVENTHOOK, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_MOUSE, LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW,
-    GetWindowTextW, GetWindowThreadProcessId, RegisterClassW, SetTimer, TranslateMessage, CHILDID_SELF,
-    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE, MSG, OBJID_WINDOW,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WINEVENT_OUTOFCONTEXT,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, FindWindowW, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, RegisterClassW, SetTimer,
+    TranslateMessage, CHILDID_SELF, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
+    HWND_MESSAGE, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXSCREEN,
+    SM_CYSCREEN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK, WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -1021,4 +1030,380 @@ pub fn spawn() {
             let _ = unsafe { UnhookWinEvent(name_change_hook) };
         }
     });
+}
+
+// ============================================================================
+// Actions (SPEC.md §9.1) -- taskbar reordering.
+//
+// Per this project's "engine decides, client executes" principle (see
+// CLAUDE.md), this function doesn't decide *what* order to reorder into --
+// that's `ordering.compute_dock_order`'s job, engine-side, already done
+// and riding along in `organize_plan`'s `dock_order` field. This is only
+// the execution mechanism, built and manually verified against
+// synthetic/hardcoded input, exactly like Mukil's identical macOS
+// `reorder_dock` -- there is deliberately no caller anywhere in this
+// codebase yet wiring real engine output in, since nothing on this
+// platform calls `request_organize` today either.
+//
+// Mirrors `reorder_dock`'s *contract* (reorder only the icons named,
+// leave everything else alone, fully reversible) but not its
+// *mechanism*: macOS edits `com.apple.dock.plist` directly -- a simple,
+// human-readable, decade-battle-tested-by-precedent (dockutil et al.)
+// data structure with the bundle id sitting right in each entry. Windows'
+// closest equivalent, the registry value at
+// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband\Favorites`,
+// was investigated first (a throwaway spike, not part of this codebase)
+// and abandoned: it's an undocumented, non-trivial binary structure --
+// the first bytes don't parse as a valid shell-item-list size header the
+// way a naive port of the macOS approach assumes, and the raw bytes show
+// embedded strings/markers consistent with a materially more complex
+// format than "a list of pinned paths." Guessing at that format and
+// writing a wrong reconstruction back risks corrupting the user's real,
+// live pinned taskbar -- a meaningfully worse failure mode than the
+// macOS case, so that path was not pursued further.
+//
+// Built instead on UI Automation (already proven reliable for reading
+// real taskbar buttons in the hover-detection spike above) plus
+// `SendInput` to synthesize the same mouse drag a real user performs to
+// reorder a taskbar icon -- there is no public reorder API either, but
+// this at least never touches an undocumented data format directly.
+// ============================================================================
+
+/// How many times to retry a single drag before giving up on it. A real,
+/// live spike (not part of this codebase) found the very first drag
+/// attempt can silently fail to register as a drag at all -- the
+/// taskbar's own drag-detection apparently needs the synthesized
+/// mouse-down to have already been sitting still for a beat, which a
+/// cold first attempt doesn't reliably produce -- with no error, no
+/// signal, just an unchanged order. A naive fire-and-forget
+/// implementation that assumed success after one attempt corrupted the
+/// intended "fully reversible" guarantee during that same spike (a
+/// "restore" drag that was actually the first real, silent swap).
+/// Verifying via a fresh UI Automation read after every drag and retrying
+/// on mismatch, rather than trusting that a drag "must have" worked, is
+/// the fix.
+const MAX_DRAG_RETRIES: u32 = 3;
+
+/// Milliseconds to hold the mouse down before starting to move, and to
+/// wait after arriving at the drop point before releasing -- Windows'
+/// drag-vs-click detection needs real elapsed time, not just movement,
+/// to recognize a drag. Untuned starting point (a live spike confirmed
+/// this magnitude works at least most of the time; not calibrated to a
+/// minimum).
+const DRAG_SETTLE_MS: u64 = 150;
+
+/// How many intermediate positions to move through during a drag, and
+/// the pause between each -- a single instantaneous jump from source to
+/// destination is indistinguishable from a click-release-elsewhere to
+/// the taskbar's drag handling; real incremental movement is what makes
+/// it register as an actual drag.
+const DRAG_STEPS: i32 = 15;
+const DRAG_STEP_INTERVAL_MS: u64 = 30;
+
+/// One taskbar button UI Automation found, with enough to both identify
+/// it (`app_id`, see `reorder_taskbar`'s doc comment for exactly what
+/// identity space this is) and physically drag it (`center`, the point
+/// `SendInput` targets).
+struct TaskbarButton {
+    app_id: String,
+    center: (i32, i32),
+}
+
+fn rect_center(rect: &windows::Win32::Foundation::RECT) -> (i32, i32) {
+    ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+}
+
+/// Every real, currently pinned/running taskbar app button, left-to-right
+/// in their current on-screen order -- the taskbar's own visual order
+/// *is* the data this function both reads and writes, there is no
+/// separate backing list to query the way the abandoned registry
+/// approach would have offered.
+///
+/// `app_id` comes from each button's UI Automation `AutomationId`, which
+/// a live investigation (not part of this codebase) found takes the
+/// literal form `"Appid: <value>"` on this Windows 11 build, where
+/// `<value>` is the same AppUserModelID Windows itself uses for taskbar
+/// grouping. This is a real, first-class Windows identity concept
+/// (`PKEY_AppUserModel_ID`), not something reverse-engineered -- but it
+/// is **not always the same string as `AppIdentity.identity`** elsewhere
+/// in this file. For a UWP app the two coincide exactly (this function's
+/// `app_id` strips the `"Appid: "` prefix the same way `AppIdentity`
+/// strips nothing extra beyond its own `"aumid:"` prefix -- e.g. both
+/// resolve to `Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`, confirmed
+/// against real Calculator/Copilot/Store buttons live). For an ordinary
+/// Win32 app, they do not: Chrome's button showed `"Chrome"`, Edge's
+/// showed `"MSEdge"`, neither resembling an exe path at all. A follow-up
+/// check (also a throwaway spike) tried resolving a live window's own
+/// taskbar AppUserModelID directly via the public
+/// `SHGetPropertyStoreForWindow`/`PKEY_AppUserModel_ID` API, hoping to
+/// build a clean bridge -- it matched for Chrome/Edge/Calculator, but
+/// **came back empty for Visual Studio Code**, even though VS Code's own
+/// taskbar button plainly showed `"Microsoft.VisualStudioCode"` via UI
+/// Automation. So a live window's own property store is not a reliable
+/// stand-in for what the taskbar actually displays for every app --
+/// bridging `AppIdentity.identity`'s exe-path convention to this
+/// function's `app_id` space for ordinary Win32 apps is a real, still-
+/// open gap, not solved here, and not safe to assume solved by that one
+/// API alone. Until it's built, `desired_order` entries only actually
+/// match for `"aumid:..."`-style identities (stripped to their bare
+/// AUMID) -- an ordinary exe-path identity in `desired_order` is simply
+/// never found among real buttons and silently ignored, same permissive
+/// "not currently present" handling `reorder_dock` already uses for a
+/// bundle id that isn't pinned.
+fn enumerate_taskbar_buttons(automation: &IUIAutomation) -> Result<Vec<TaskbarButton>, String> {
+    unsafe {
+        let tray_hwnd = FindWindowW(windows::core::w!("Shell_TrayWnd"), None)
+            .map_err(|e| format!("could not find the taskbar window: {e}"))?;
+        let element = automation
+            .ElementFromHandle(tray_hwnd)
+            .map_err(|e| format!("could not access the taskbar's UI Automation element: {e}"))?;
+        let condition = automation
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0))
+            .map_err(|e| format!("could not build the taskbar button search condition: {e}"))?;
+        let found = element
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("could not enumerate taskbar buttons: {e}"))?;
+        let count = found.Length().unwrap_or(0);
+
+        let mut buttons = Vec::new();
+        for i in 0..count {
+            let Ok(item) = found.GetElement(i) else { continue };
+            let name = item.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+            // System-tray buttons (chevron, clock, network/volume icons)
+            // are also `Button` control type but aren't reorderable app
+            // icons -- real app buttons' names always end in this
+            // suffix, added by the taskbar itself.
+            if !(name.contains("running window") || name.contains("pinned")) {
+                continue;
+            }
+            let automation_id: IUIAutomationElement = item; // keep binding name meaningful below
+            let raw_id = automation_id.CurrentAutomationId().map(|s| s.to_string()).unwrap_or_default();
+            let Some(app_id) = raw_id.strip_prefix("Appid: ") else { continue };
+            let rect = automation_id.CurrentBoundingRectangle().unwrap_or_default();
+            if rect.right <= rect.left {
+                continue;
+            }
+            buttons.push(TaskbarButton { app_id: app_id.to_string(), center: rect_center(&rect) });
+        }
+        buttons.sort_by_key(|b| b.center.0);
+        Ok(buttons)
+    }
+}
+
+fn send_mouse_input(x: i32, y: i32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) {
+    unsafe {
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: x * 65535 / screen_w,
+                    dy: y * 65535 / screen_h,
+                    mouseData: 0,
+                    dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Synthesizes a real mouse drag from `from` to `to`, in real screen
+/// coordinates -- the same physical action a user performs to reorder a
+/// taskbar icon by hand, since there is no reorder API to call instead.
+/// Real, incremental movement and real elapsed time
+/// (`DRAG_STEPS`/`DRAG_SETTLE_MS`) are both necessary for the taskbar to
+/// recognize this as a drag rather than a click; see those constants'
+/// doc comments for why. This visibly moves the user's actual on-screen
+/// cursor -- an inherent, disruptive cost of this mechanism (unlike the
+/// abandoned registry-edit approach, which would have been invisible),
+/// worth the caller keeping in mind before invoking this outside of a
+/// deliberate, user-visible reorganize action.
+fn drag(from: (i32, i32), to: (i32, i32)) {
+    send_mouse_input(from.0, from.1, MOUSEEVENTF_MOVE);
+    std::thread::sleep(std::time::Duration::from_millis(DRAG_SETTLE_MS));
+    send_mouse_input(from.0, from.1, MOUSEEVENTF_LEFTDOWN);
+    std::thread::sleep(std::time::Duration::from_millis(DRAG_SETTLE_MS));
+
+    for i in 1..=DRAG_STEPS {
+        let x = from.0 + (to.0 - from.0) * i / DRAG_STEPS;
+        let y = from.1 + (to.1 - from.1) * i / DRAG_STEPS;
+        send_mouse_input(x, y, MOUSEEVENTF_MOVE);
+        std::thread::sleep(std::time::Duration::from_millis(DRAG_STEP_INTERVAL_MS));
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(DRAG_SETTLE_MS));
+    send_mouse_input(to.0, to.1, MOUSEEVENTF_LEFTUP);
+    std::thread::sleep(std::time::Duration::from_millis(DRAG_SETTLE_MS * 2));
+}
+
+/// Reorders the taskbar's pinned/running app icons so that every
+/// identity in `desired_order` (see `enumerate_taskbar_buttons`'s doc
+/// comment for exactly which identity space this is -- today, in
+/// practice, only `"aumid:..."`-style identities actually match a real
+/// button) appears, among themselves, in that relative order. Every icon
+/// not named in `desired_order` is never dragged directly -- this *is*
+/// the mechanical form of "manually-positioned items are Tier 0 and
+/// never auto-moved," the same principle `reorder_dock` implements by
+/// only touching plist slots it was told about.
+///
+/// **A real, honest difference from `reorder_dock`'s guarantee, not
+/// present there**: because this works by dragging real icons past each
+/// other on a real, shared timeline (there is no atomic "rewrite the
+/// whole array" the way a plist edit gets for free), an untouched icon
+/// that happens to sit *between* two icons this function reorders will
+/// get physically bumped by one slot as a side effect of the drag
+/// passing over it -- its position relative to *other* untouched icons
+/// is preserved, but its absolute slot isn't guaranteed identical to
+/// before. `reorder_dock` has no equivalent caveat, since it edits array
+/// slots directly rather than simulating physical movement. Not expected
+/// to matter in practice given the engine's own `compute_dock_order`
+/// keeps Tier 0 apps as a contiguous block ahead of everything
+/// reorderable (see `ordering.py`), so the interspersed case this
+/// caveat describes shouldn't arise from real `dock_order` output -- but
+/// it's a real property of this mechanism, stated plainly rather than
+/// silently assumed away.
+///
+/// Verifies every drag against a fresh UI Automation read and retries up
+/// to `MAX_DRAG_RETRIES` times before giving up -- see `MAX_DRAG_RETRIES`'s
+/// doc comment for why this isn't optional. Returns `Err` (touching
+/// nothing further) the moment a drag can't be confirmed after retrying,
+/// rather than continuing to reorder from a state that might not be what
+/// this function thinks it is.
+///
+/// Fully reversible in the same sense `reorder_dock` is: calling this
+/// again with the previous relative order restores it exactly, since
+/// every step is a pure reordering of existing icons, never an add,
+/// remove, pin, or unpin.
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+pub fn reorder_taskbar(desired_order: &[String]) -> Result<(), String> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(|e| format!("CoInitializeEx failed: {e}"))?;
+    let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| format!("could not create the UI Automation client: {e}"))?;
+
+    // Bubble-sort via adjacent (within the matched subsequence, not
+    // necessarily physically adjacent on screen) swaps -- the only drag
+    // shape actually verified live. A multi-slot drag (dragging an icon
+    // several positions in one motion) was never tested and may not
+    // behave the same way the taskbar's own insert-at-drop-point
+    // semantics would suggest, so this deliberately only ever performs
+    // the one primitive that's confirmed to work, repeated as many times
+    // as needed. Bounded by a worst-case swap count so an unexpected,
+    // persistently-inconsistent state can't spin forever.
+    let max_total_swaps = desired_order.len().saturating_mul(desired_order.len());
+    let mut swaps_performed = 0usize;
+
+    loop {
+        let current = enumerate_taskbar_buttons(&automation)?;
+        let matched: Vec<&TaskbarButton> =
+            current.iter().filter(|b| desired_order.iter().any(|d| taskbar_identity_matches(d, &b.app_id))).collect();
+
+        // Where each matched button's app_id sits in desired_order --
+        // this is the target relative order to sort `matched` into.
+        let target_index_of = |app_id: &str| -> usize {
+            desired_order.iter().position(|d| taskbar_identity_matches(d, app_id)).unwrap_or(usize::MAX)
+        };
+
+        let mut out_of_order_pair = None;
+        for w in matched.windows(2) {
+            if target_index_of(&w[0].app_id) > target_index_of(&w[1].app_id) {
+                out_of_order_pair = Some((w[0].app_id.clone(), w[1].app_id.clone(), w[0].center, w[1].center));
+                break;
+            }
+        }
+
+        let Some((id_a, id_b, from, to)) = out_of_order_pair else {
+            return Ok(()); // already in the desired relative order
+        };
+
+        if swaps_performed >= max_total_swaps {
+            return Err(format!(
+                "gave up after {swaps_performed} swaps without reaching the desired order -- \
+                 taskbar state may be inconsistent with what this function expected"
+            ));
+        }
+
+        // Dragging id_a (currently left of id_b, but wanting to end up
+        // after it) to id_b's position should leave id_a to the right of
+        // id_b once it lands -- that's the one, specific outcome that
+        // counts as this particular drag having actually taken effect.
+        let mut confirmed = false;
+        for _ in 0..MAX_DRAG_RETRIES {
+            drag(from, to);
+            swaps_performed += 1;
+            let after = enumerate_taskbar_buttons(&automation)?;
+            let index_of = |id: &str| after.iter().position(|b| b.app_id == id);
+            if let (Some(a_idx), Some(b_idx)) = (index_of(&id_a), index_of(&id_b)) {
+                if a_idx > b_idx {
+                    confirmed = true;
+                    break;
+                }
+            }
+        }
+
+        if !confirmed {
+            return Err(format!(
+                "a drag intended to move '{id_a}' past '{id_b}' did not visibly take effect after \
+                 {MAX_DRAG_RETRIES} attempts"
+            ));
+        }
+    }
+}
+
+/// `desired_order` entries use `AppIdentity.identity`'s convention
+/// (`"aumid:<AUMID>"` or an exe path); a real taskbar button's `app_id`
+/// (see `enumerate_taskbar_buttons`) is the bare AppUserModelID with no
+/// prefix. The only identity space where these are known to coincide
+/// today is UWP apps -- strip `desired`'s `"aumid:"` prefix and compare
+/// directly. An exe-path `desired` entry has no known equivalent in the
+/// taskbar's own id space yet (see `enumerate_taskbar_buttons`'s doc
+/// comment) and never matches here -- silently, same permissive handling
+/// as a bundle id that isn't currently pinned in `reorder_dock`.
+fn taskbar_identity_matches(desired: &str, taskbar_app_id: &str) -> bool {
+    desired.strip_prefix("aumid:").is_some_and(|aumid| aumid == taskbar_app_id)
+}
+
+#[cfg(test)]
+mod reorder_taskbar_manual_verification {
+    use super::*;
+
+    // Not run by `cargo test` normally (`#[ignore]`) -- this manipulates
+    // the real, live taskbar on whatever machine runs it, same
+    // synthetic/hardcoded-input verification `reorder_dock` got on
+    // macOS. Run explicitly with:
+    //   cargo test --lib reorder_taskbar_manual_verification -- --ignored --nocapture
+    // Requires two real, currently pinned UWP apps physically adjacent on
+    // the taskbar (edit the identities below to match whatever's
+    // actually pinned on the machine running this) -- deliberately not
+    // run against two far-apart icons, since only an adjacent drag has
+    // ever been verified live; see `reorder_taskbar`'s doc comment.
+    #[test]
+    #[ignore]
+    fn swaps_two_adjacent_pinned_uwp_apps_and_restores_them() {
+        let a = "AD2F1837.myHP_v10z8vjag6ke6!App";
+        let b = "Microsoft.WindowsStore_8wekyb3d8bbwe!App";
+        let aumid_a = format!("aumid:{a}");
+        let aumid_b = format!("aumid:{b}");
+
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().expect("CoInitializeEx failed");
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.expect("CoCreateInstance failed");
+        let before = enumerate_taskbar_buttons(&automation).expect("enumerate failed");
+        let index_of = |id: &str| before.iter().position(|btn| btn.app_id == id);
+        let (a_idx, b_idx) = (index_of(a).expect("app 'a' not pinned"), index_of(b).expect("app 'b' not pinned"));
+        // Capture the real starting relative order so this test restores
+        // it exactly, regardless of which order was live going in.
+        let original_order =
+            if a_idx < b_idx { vec![aumid_a.clone(), aumid_b.clone()] } else { vec![aumid_b.clone(), aumid_a.clone()] };
+        let swapped_order =
+            if a_idx < b_idx { vec![aumid_b.clone(), aumid_a.clone()] } else { vec![aumid_a.clone(), aumid_b.clone()] };
+
+        reorder_taskbar(&swapped_order).expect("swap failed");
+        reorder_taskbar(&original_order).expect("restore failed");
+    }
 }
