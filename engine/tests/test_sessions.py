@@ -10,7 +10,10 @@ from tidepool_engine.sessions import (
     SESSION_GAP_MS,
     build_session_restore_plan,
     list_sessions,
+    poll_session_commands,
+    queue_session_command,
     record_session_activity,
+    record_session_window,
 )
 
 
@@ -142,7 +145,16 @@ def test_restore_plan_splits_tabs_and_apps_and_leaves_files_and_layout_empty(con
 
 def test_restore_plan_for_unknown_session_is_empty_not_an_error(conn):
     plan = build_session_restore_plan(conn, "test-profile", "does-not-exist")
-    assert plan == {"type": "session_restore_plan", "tabs": [], "apps": [], "files": [], "window_bounds": []}
+    assert plan == {
+        "type": "session_restore_plan",
+        "session_id": "does-not-exist",
+        "label": None,
+        "window_id": None,
+        "tabs": [],
+        "apps": [],
+        "files": [],
+        "window_bounds": [],
+    }
 
 
 # --- bridge wiring ------------------------------------------------------------
@@ -197,3 +209,99 @@ def test_request_sessions_and_request_session_restore_through_handle_message(con
 
     missing_id_error = bridge.handle_message(conn, "test-profile", {"type": "request_session_restore"})
     assert missing_id_error["type"] == "error"
+
+
+# --- session commands (the restore/delete overlay clicks) --------------------
+
+
+def test_queue_session_command_rejects_unknown_action(conn):
+    with pytest.raises(ValueError):
+        queue_session_command(conn, "test-profile", "some-session", "explode")
+
+
+def test_poll_session_commands_returns_and_consumes_in_order(conn):
+    a = _target(conn, "hash-a")
+    b = _target(conn, "hash-b")
+    session_a = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+    session_b = record_session_activity(conn, "test-profile", b, ts=1000 + SESSION_GAP_MS + 1, duration_ms=1000)
+
+    queue_session_command(conn, "test-profile", session_a, "restore")
+    queue_session_command(conn, "test-profile", session_b, "delete")
+
+    first_poll = poll_session_commands(conn, "test-profile")
+    assert [c["action"] for c in first_poll] == ["restore", "delete"]
+    assert [c["session_id"] for c in first_poll] == [session_a, session_b]
+
+    # Consumed -- a second poll with nothing new queued sees nothing.
+    assert poll_session_commands(conn, "test-profile") == []
+
+
+def test_poll_session_commands_only_returns_this_profile(conn):
+    migrate(conn, "other-profile")
+    a = _target(conn, "hash-a")
+    session_a = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+    z = upsert_target(
+        conn, "other-profile", TargetInput(kind="tab", title="Other", url_hash="hash-z", domain="other.example.com")
+    )
+    session_z = record_session_activity(conn, "other-profile", z, ts=1000, duration_ms=1000)
+
+    queue_session_command(conn, "test-profile", session_a, "restore")
+    queue_session_command(conn, "other-profile", session_z, "restore")
+
+    result = poll_session_commands(conn, "test-profile")
+    assert len(result) == 1
+    assert result[0]["session_id"] == session_a
+
+
+def test_record_session_window_persists_and_shows_up_in_list_and_restore_plan(conn):
+    a = _target(conn, "hash-a")
+    session_id = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+
+    assert list_sessions(conn, "test-profile")[0]["window_id"] is None
+
+    record_session_window(conn, "test-profile", session_id, "chrome-window-42")
+
+    assert list_sessions(conn, "test-profile")[0]["window_id"] == "chrome-window-42"
+    plan = build_session_restore_plan(conn, "test-profile", session_id)
+    assert plan["window_id"] == "chrome-window-42"
+
+
+def test_queue_and_poll_session_commands_through_handle_message(conn):
+    a = _target(conn, "hash-a")
+    session_id = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+
+    queued = bridge.handle_message(
+        conn, "test-profile", {"type": "queue_session_command", "session_id": session_id, "action": "restore"}
+    )
+    assert queued["type"] == "session_command_queued"
+    assert queued["id"]
+
+    bad = bridge.handle_message(
+        conn, "test-profile", {"type": "queue_session_command", "session_id": session_id, "action": "nonsense"}
+    )
+    assert bad["type"] == "error"
+
+    polled = bridge.handle_message(conn, "test-profile", {"type": "poll_session_commands"})
+    assert polled["type"] == "session_commands"
+    assert len(polled["commands"]) == 1
+    assert polled["commands"][0]["action"] == "restore"
+
+    # Consumed -- polling again sees nothing left.
+    polled_again = bridge.handle_message(conn, "test-profile", {"type": "poll_session_commands"})
+    assert polled_again["commands"] == []
+
+
+def test_record_session_window_through_handle_message(conn):
+    a = _target(conn, "hash-a")
+    session_id = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+
+    ack = bridge.handle_message(
+        conn,
+        "test-profile",
+        {"type": "record_session_window", "session_id": session_id, "window_id": 42},
+    )
+    assert ack["type"] == "ack"
+    assert list_sessions(conn, "test-profile")[0]["window_id"] == "42"
+
+    missing = bridge.handle_message(conn, "test-profile", {"type": "record_session_window", "session_id": session_id})
+    assert missing["type"] == "error"

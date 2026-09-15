@@ -3036,3 +3036,122 @@ Mac OS X accessibility APIs), not a guarantee — treat the recursive-
 subrole-search approach (not a fixed depth or fixed child index) as the
 resilience measure that already follows from this pass's own findings,
 not something still to design.
+
+## Session-restore clusters (2026-09-15) — a new idea from this session, not in SPEC.md
+
+The product idea: clicking "restore" on a past session shouldn't just
+reopen a pile of individual tabs — it should bring back that session's
+tabs and apps together as one thing (a "cluster"), and deleting a
+cluster should tear the whole thing down again, tabs and apps both, in
+one action. Worked through explicitly with Shrihan before building
+anything: the literal ask ("minimize into a cluster that sits on the
+real Dock/taskbar") isn't buildable — no desktop OS has any concept of
+one dock/taskbar icon representing a bundle of unrelated
+windows/processes, a dock icon is always per-application. The agreed
+substitute is a **Tidepool-drawn overlay**, the same "we draw our own
+UI, not the OS's" answer already recorded for the hover-stats idea
+above — not literal native dock fusion.
+
+**Built now, spanning all four pieces of the stack:**
+
+- **Engine (`sessions.py`/`db.py`/`bridge.py`)** — a new
+  `session_commands` table and three bridge messages:
+  `queue_session_command` (the overlay says "restore"/"delete" for a
+  session_id), `poll_session_commands` (extension polls, gets
+  not-yet-consumed commands, they're marked consumed in the same call —
+  at-most-once delivery, same shape as observations.py's `pushed_at`),
+  and `record_session_window` (extension reports back which Chrome
+  window it opened for a session). That last one finally gives
+  `sessions.window_id` — present in the schema since early in this
+  project, never populated — a real writer. `build_session_restore_plan`
+  now also returns `session_id`/`label`/`window_id` so a caller doesn't
+  need a second lookup. 8 new tests, 288 passing overall (up from 282).
+  This is why the overlay doesn't need a live push channel from the
+  engine: same polling substitute already used for notification
+  delivery, not a new architecture gap.
+- **Tauri app (`app/src-tauri/src/lib.rs`, new)** — three commands the
+  overlay calls: `list_session_clusters`, `restore_session_cluster`
+  (fetches the plan, relaunches every app **in-process** via the
+  existing `relaunch_app_by_identity`/`relaunch_app_by_bundle_id`
+  functions — no bridge round trip needed for that half, since this
+  binary already owns the native relaunch mechanism — then queues a
+  `restore` command for the extension to pick up the tab half),
+  `delete_session_cluster` (same shape, gracefully quits every app via
+  `request_graceful_quit`, then queues `delete`). A third,
+  deliberate duplicate of the small TCP `EngineClient` pattern already
+  in both sensor files, same reasoning as those two. `relaunch_app`/
+  `graceful_quit` are thin `#[cfg]` wrappers giving one call site a name
+  that works on both platforms, since Saarang's and Mukil's relaunch
+  functions kept their own platform-specific names. Gave
+  `relaunch_app_by_identity`/`relaunch_app_by_bundle_id`/
+  `request_graceful_quit` (macOS) their first real callers, so their
+  `#[allow(dead_code)]` markers are gone on macOS (Windows' Lane-1
+  functions still carry theirs — this machine can't compile that `#[cfg]`
+  branch to know whether they'd still be needed there too). Compiles
+  clean, `cargo build` verified.
+- **Extension (`extension/background.js`, `manifest.json`)** — new
+  `alarms` permission, `chrome.alarms` (not `setInterval`, which dies
+  with an MV3 service worker) polling `poll_session_commands` every
+  minute. `executeSessionRestore` now opens a session's tabs into a
+  **new dedicated window** (the actual "cluster" as far as Chrome is
+  concerned — there's no in-window tab-group wrapper, the window itself
+  is the grouping) instead of the current window, and reports the new
+  window's id back via `record_session_window`; if the plan already
+  carries a live `window_id` from an earlier restore, it focuses that
+  window instead of duplicating tabs. A new `executeSessionDelete`
+  closes a session's window via `chrome.windows.remove`. **Deliberately
+  edited by this session despite `background.js` being Mukil's Lane 2
+  file** — same justification CLAUDE.md already gives for why Lane 2 is
+  "OS-agnostic, not inherently his" (assigned to him only because his
+  machine can test it, not because it's structurally his alone); flagged
+  here explicitly rather than silently crossing a lane boundary.
+  **Known, stated gap**: closing a session's window on `delete` relies on
+  an in-memory `sessionWindowIds` map local to this extension instance —
+  if the service worker restarted since that session was last restored
+  *by this extension*, delete is skipped with a `console.warn` rather
+  than guessed at (the engine's own persisted `window_id` exists
+  precisely to cover this, but re-fetching it via
+  `request_session_restore` would collide with the exact same response
+  type that already triggers a fresh restore — solving that collision
+  needs a second, distinct response shape, not built here). `node
+  --check` clean; **no real Chrome load** — same blocker already on
+  record for this machine (Chrome 153.x's `--load-extension` doesn't
+  work at all here, manual click still required, see "Extension-side
+  execution" above) — so this is unverified against real Chrome tab/
+  window behavior, same honest caveat as everything else in that
+  section.
+- **UI (`app/src/`, first real panel — SPEC.md §6.3's own dedicated
+  design pass has not happened yet, this is a functional first pass
+  scoped to just this feature, not that pass)** — replaced the default
+  Tauri template with a Sessions panel: one card per session (label,
+  item count, started/ended time), Restore/Delete buttons calling the
+  three commands above, inline error display if some apps failed to
+  relaunch/quit. Light/dark aware, matching the template's existing
+  `prefers-color-scheme` handling.
+
+**Not done / real gaps, stated plainly:**
+
+- **No live end-to-end run.** Nothing here was exercised against a real
+  running engine + real Chrome + a real launched Tauri window together —
+  this machine already has a real, long-running engine process attached
+  to Shrihan's actual daily-use database (up since before this session,
+  real browsing history in it), and queuing a real `session_command`
+  against it would risk a real Chrome window popping open/closed
+  unexpectedly against his real data — deliberately not done without
+  asking first. Verification here is: 288 passing engine tests (8 new,
+  isolated in-memory DBs, not the real database), a clean `cargo build`,
+  and a clean `node --check` — real confidence in each piece in
+  isolation, not a substitute for a real run.
+- **App quitting still only works against the placeholder allowlist**
+  (`PLACEHOLDER_QUIT_ALLOWLIST` in each sensor file) — an app not on it
+  fails gracefully (shows up in `delete_session_cluster`'s
+  `quit_errors`, the tab/window side still closes) rather than crashing,
+  but real allowlist-driven quitting is still blocked on the onboarding
+  UI that doesn't exist yet, same gap §9.1 already documents.
+- **The "cluster" is a Chrome window, not a visually fused unit with the
+  relaunched apps.** The overlay's card is what ties a session's tabs
+  and apps together conceptually; there's no on-screen arrangement
+  (tiling, positioning) connecting the actual restored window and the
+  actual relaunched app windows once they're open — window
+  layout/positioning is the same §10.2 gap already blocked on
+  accessibility-API work neither sensor has built.

@@ -1,6 +1,3 @@
-.logo.vanilla:hover {
-  filter: drop-shadow(0 0 2em #ffe21c);
-}
 :root {
   font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
   font-size: 16px;
@@ -18,60 +15,103 @@
 }
 
 .container {
-  margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
+  margin: 0 auto;
+  max-width: 640px;
+  padding: 2.5em 1.5em 4em;
 }
 
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
-
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
-
-.row {
-  display: flex;
-  justify-content: center;
-}
-
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
-
-a:hover {
-  color: #535bf2;
+.page-header {
+  position: relative;
+  margin-bottom: 1.5em;
 }
 
 h1 {
-  text-align: center;
+  margin: 0 0 0.3em;
 }
 
-input,
+.subtitle {
+  margin: 0;
+  color: #666;
+  max-width: 46em;
+}
+
+.refresh-btn {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+
+.status-msg {
+  color: #666;
+  font-style: italic;
+}
+
+.session-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75em;
+}
+
+.session-empty {
+  color: #666;
+  font-style: italic;
+}
+
+.session-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75em;
+  border-radius: 10px;
+  padding: 1em 1.2em;
+  background-color: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.session-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2em;
+  text-align: left;
+}
+
+.session-label {
+  font-weight: 600;
+}
+
+.session-meta {
+  color: #777;
+  font-size: 0.85em;
+}
+
+.session-card-actions {
+  display: flex;
+  gap: 0.5em;
+}
+
+.session-card-error {
+  flex-basis: 100%;
+  margin: 0.3em 0 0;
+  color: #b3261e;
+  font-size: 0.85em;
+  text-align: left;
+}
+
 button {
   border-radius: 8px;
   border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
+  padding: 0.5em 1em;
+  font-size: 0.95em;
   font-weight: 500;
   font-family: inherit;
   color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
-}
-
-button {
+  background-color: #eeeeee;
   cursor: pointer;
+  transition: border-color 0.2s;
 }
 
 button:hover {
@@ -79,16 +119,15 @@ button:hover {
 }
 button:active {
   border-color: #396cd8;
-  background-color: #e8e8e8;
+  background-color: #e0e0e0;
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
-input,
-button {
-  outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
+.delete-btn {
+  color: #b3261e;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -97,16 +136,27 @@ button {
     background-color: #2f2f2f;
   }
 
-  a:hover {
-    color: #24c8db;
+  .subtitle,
+  .status-msg,
+  .session-meta,
+  .session-empty {
+    color: #aaa;
   }
 
-  input,
+  .session-card {
+    background-color: #3a3a3a;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+
   button {
     color: #ffffff;
     background-color: #0f0f0f98;
   }
   button:active {
     background-color: #0f0f0f69;
+  }
+
+  .delete-btn {
+    color: #ff8a80;
   }
 }

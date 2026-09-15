@@ -112,6 +112,18 @@ function connect() {
       executeSessionRestore(message).catch((e) => console.warn("tidepool: session restore failed:", e));
       return;
     }
+    if (message && message.type === "session_commands") {
+      for (const command of message.commands || []) {
+        if (command.action === "restore") {
+          send({ type: "request_session_restore", session_id: command.session_id });
+        } else if (command.action === "delete") {
+          executeSessionDelete(command.session_id).catch((e) =>
+            console.warn("tidepool: session delete failed:", e)
+          );
+        }
+      }
+      return;
+    }
     console.log("tidepool: native host says", message);
   });
   port.onDisconnect.addListener(() => {
@@ -324,10 +336,67 @@ async function executeOrganizePlan(plan) {
 // a real URL alongside the hash is a schema/privacy tradeoff this file
 // has no business deciding on its own.
 async function executeSessionRestore(plan) {
-  for (const tab of plan.tabs || []) {
-    if (!tab.domain) continue;
-    await chrome.tabs.create({ url: `https://${tab.domain}`, active: false });
+  // Already open from an earlier restore this session (or a prior run
+  // whose window_id the engine still remembers, see sessions.py's
+  // record_session_window) -- focus it instead of opening a second,
+  // duplicate cluster window for the same session.
+  if (plan.window_id) {
+    try {
+      await chrome.windows.update(Number(plan.window_id), { focused: true });
+      sessionWindowIds.set(plan.session_id, Number(plan.window_id));
+      return;
+    } catch (e) {
+      // Window's gone (closed by hand, or a stale id from a previous
+      // browser run -- Chrome window ids don't survive a restart) --
+      // fall through and open a fresh one below.
+    }
   }
+
+  const urls = (plan.tabs || []).filter((t) => t.domain).map((t) => `https://${t.domain}`);
+  if (urls.length === 0) return;
+
+  // The "cluster" this session's tabs live in isn't a Chrome tab group --
+  // it's this whole dedicated window, kept separate from whatever else
+  // the user has open elsewhere. The Tidepool overlay is what represents
+  // it as a single clickable card; Chrome itself never sees anything
+  // fancier than "a window with these tabs in it."
+  const created = await chrome.windows.create({ url: urls, focused: true });
+  if (created?.id != null) {
+    sessionWindowIds.set(plan.session_id, created.id);
+    send({ type: "record_session_window", session_id: plan.session_id, window_id: created.id });
+  }
+}
+
+// Mirrors sessionWindowIds's role for delete: the engine's own
+// sessions.window_id column is the durable record (survives an
+// extension service-worker restart), but this extension only ever
+// learns it back out via a fresh session_restore_plan response --
+// requesting one here would collide with the exact same response type
+// executeSessionRestore above reacts to, re-opening tabs the user is
+// trying to close. So delete relies on this in-memory map instead,
+// populated the moment this extension instance itself did the restore.
+// A stated, known gap, same shape as every other "nothing tracks this
+// across a cold restart yet" limitation already in this file: if the
+// extension's service worker was restarted since the session was last
+// restored here, a delete command for it is skipped with a warning
+// rather than guessed at.
+const sessionWindowIds = new Map();
+
+async function executeSessionDelete(sessionId) {
+  const windowId = sessionWindowIds.get(sessionId);
+  if (windowId == null) {
+    console.warn(
+      `tidepool: delete requested for session ${sessionId}, but this extension instance never restored it ` +
+        "(or the service worker restarted since) -- no known window to close."
+    );
+    return;
+  }
+  try {
+    await chrome.windows.remove(windowId);
+  } catch (e) {
+    // Already closed by hand -- nothing left to do.
+  }
+  sessionWindowIds.delete(sessionId);
 }
 
 // SPEC.md §5.1 Tier 2 v1 scope: real embeddings-based content analysis.
@@ -411,6 +480,23 @@ function startTrackingFocus(tabId) {
   focusStartedAt = Date.now();
 }
 
+// The overlay/Tauri app queues a restore/delete session_command
+// (engine's session_commands table) but has no direct channel to this
+// extension -- same "no real engine-push onto an open connection"
+// architecture gap notification delivery already works around by
+// polling (see observations.py's Current status entry in CLAUDE.md).
+// chrome.alarms, not setInterval: an MV3 service worker gets killed
+// when idle and setInterval dies with it, where an alarm wakes the
+// worker back up on schedule.
+const SESSION_COMMAND_POLL_ALARM = "tidepool-session-command-poll";
+const SESSION_COMMAND_POLL_MINUTES = 1;
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === SESSION_COMMAND_POLL_ALARM) {
+    send({ type: "poll_session_commands" });
+  }
+});
+
 chrome.runtime.onInstalled.addListener(() => {
   console.log("Tidepool extension installed");
   // Explicit trigger for the guaranteed "day one, zero activity" moment
@@ -418,6 +504,16 @@ chrome.runtime.onInstalled.addListener(() => {
   // (e.g. the first focus event), but that could be seconds or minutes
   // away. This makes it happen immediately on install instead.
   connect();
+  chrome.alarms.create(SESSION_COMMAND_POLL_ALARM, { periodInMinutes: SESSION_COMMAND_POLL_MINUTES });
+});
+
+// alarms created via chrome.alarms.create persist across browser
+// restarts on their own, but not across an extension *update* (a fresh
+// install of a new version starts with no alarms) -- re-create on
+// startup too so a version bump doesn't silently stop polling until the
+// next reinstall.
+chrome.runtime.onStartup.addListener(() => {
+  chrome.alarms.create(SESSION_COMMAND_POLL_ALARM, { periodInMinutes: SESSION_COMMAND_POLL_MINUTES });
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {

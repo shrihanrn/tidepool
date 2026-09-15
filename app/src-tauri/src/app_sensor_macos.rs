@@ -739,7 +739,6 @@ const PLACEHOLDER_QUIT_ALLOWLIST: &[&str] = &["com.apple.TextEdit", "com.apple.c
 /// running instances were sent a terminate request otherwise (almost
 /// always 0 or 1 in practice, but `NSRunningApplication` doesn't rule out
 /// more).
-#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
 pub fn request_graceful_quit(bundle_id: &str) -> Result<usize, String> {
     if !PLACEHOLDER_QUIT_ALLOWLIST.contains(&bundle_id) {
         return Err(format!("{bundle_id} is not on the (placeholder) quit allowlist"));
@@ -779,7 +778,6 @@ pub fn request_graceful_quit(bundle_id: &str) -> Result<usize, String> {
 /// as the launch request is sent, not once the app has actually finished
 /// launching -- matches every other "request, don't wait" action in this
 /// file (`request_graceful_quit` above behaves the same way).
-#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
 pub fn relaunch_app_by_bundle_id(bundle_id: &str) -> Result<(), String> {
     let workspace = NSWorkspace::sharedWorkspace();
     let url = workspace

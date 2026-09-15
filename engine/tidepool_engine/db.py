@@ -197,6 +197,24 @@ CREATE TABLE IF NOT EXISTS session_members (
     PRIMARY KEY (session_id, target_id)
 );
 
+-- A one-way command queue, not a live push channel -- same "extension
+-- polls, engine never pushes onto an open connection" pattern already
+-- used for notification delivery (see observations.py). The Tidepool
+-- overlay (a Tauri window, same process as app_sensor's native
+-- relaunch/quit calls) queues a row here when the user clicks
+-- restore/delete on a session cluster; extension/background.js polls
+-- it on an interval and does the one thing only it can do -- open or
+-- close the actual Chrome tabs/window -- since the overlay has no
+-- direct channel to the browser.
+CREATE TABLE IF NOT EXISTS session_commands (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES profiles(id),
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    action TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    consumed_at INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS rules (
     id TEXT PRIMARY KEY,
     profile_id TEXT NOT NULL REFERENCES profiles(id),

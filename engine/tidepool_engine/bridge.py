@@ -281,6 +281,28 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
             return {"type": "error", "message": "request_session_restore needs session_id"}
         return sessions.build_session_restore_plan(conn, profile_id, session_id)
 
+    if msg_type == "queue_session_command":
+        session_id = message.get("session_id")
+        action = message.get("action")
+        if not session_id or action not in sessions.VALID_SESSION_COMMAND_ACTIONS:
+            return {
+                "type": "error",
+                "message": "queue_session_command needs session_id and action ('restore' or 'delete')",
+            }
+        command_id = sessions.queue_session_command(conn, profile_id, session_id, action)
+        return {"type": "session_command_queued", "id": command_id}
+
+    if msg_type == "poll_session_commands":
+        return {"type": "session_commands", "commands": sessions.poll_session_commands(conn, profile_id)}
+
+    if msg_type == "record_session_window":
+        session_id = message.get("session_id")
+        window_id = message.get("window_id")
+        if not session_id or not window_id:
+            return {"type": "error", "message": "record_session_window needs session_id and window_id"}
+        sessions.record_session_window(conn, profile_id, session_id, str(window_id))
+        return {"type": "ack"}
+
     if msg_type == "request_observations":
         return {"type": "observation_list", "observations": observations.list_observations(conn, profile_id)}
 

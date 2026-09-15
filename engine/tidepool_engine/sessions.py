@@ -32,7 +32,7 @@ import sqlite3
 import uuid
 from typing import Any, Optional
 
-from . import clustering
+from . import clustering, db
 
 # A gap this long since the last real focus event ends the current
 # session -- the next focus event starts a fresh one instead of
@@ -119,12 +119,12 @@ def record_session_activity(
 
 def list_sessions(conn: sqlite3.Connection, profile_id: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT id, started_at, ended_at, label FROM sessions WHERE profile_id = ? ORDER BY started_at DESC",
+        "SELECT id, started_at, ended_at, label, window_id FROM sessions WHERE profile_id = ? ORDER BY started_at DESC",
         (profile_id,),
     ).fetchall()
 
     sessions = []
-    for session_id, started_at, ended_at, label in rows:
+    for session_id, started_at, ended_at, label, window_id in rows:
         member_count = conn.execute(
             "SELECT COUNT(*) FROM session_members WHERE session_id = ?", (session_id,)
         ).fetchone()[0]
@@ -135,9 +135,77 @@ def list_sessions(conn: sqlite3.Connection, profile_id: str) -> list[dict[str, A
                 "ended_at": ended_at,
                 "label": label,
                 "member_count": member_count,
+                "window_id": window_id,
             }
         )
     return sessions
+
+
+# Valid `action` values for a queued session command -- the overlay's
+# two buttons, restore the cluster or tear it down for good.
+VALID_SESSION_COMMAND_ACTIONS = {"restore", "delete"}
+
+
+def queue_session_command(conn: sqlite3.Connection, profile_id: str, session_id: str, action: str) -> str:
+    """Called from the Tauri overlay (via bridge.py) when the user clicks
+    restore or delete on a session cluster. Just persists intent --
+    nothing here touches a browser tab or an OS process; only
+    extension/background.js's poll loop can do that part.
+    """
+    if action not in VALID_SESSION_COMMAND_ACTIONS:
+        raise ValueError(f"unknown session command action: {action!r}")
+    command_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO session_commands (id, profile_id, session_id, action, created_at, consumed_at) "
+        "VALUES (?, ?, ?, ?, ?, NULL)",
+        (command_id, profile_id, session_id, action, db.now_ms()),
+    )
+    conn.commit()
+    return command_id
+
+
+def poll_session_commands(conn: sqlite3.Connection, profile_id: str) -> list[dict[str, Any]]:
+    """Called from extension/background.js on an interval. Returns every
+    not-yet-consumed command and marks them consumed in the same call --
+    at-most-once delivery, same spirit as observations.py's `pushed_at`
+    (a decision recorded the moment it's handed out, not a delivery
+    receipt waited on afterward, since there's no round trip for that).
+    """
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id, session_id, action, created_at FROM session_commands "
+        "WHERE profile_id = ? AND consumed_at IS NULL ORDER BY created_at ASC",
+        (profile_id,),
+    ).fetchall()
+    conn.row_factory = None
+
+    if rows:
+        now = db.now_ms()
+        conn.executemany(
+            "UPDATE session_commands SET consumed_at = ? WHERE id = ?",
+            [(now, r["id"]) for r in rows],
+        )
+        conn.commit()
+
+    return [
+        {"id": r["id"], "session_id": r["session_id"], "action": r["action"], "created_at": r["created_at"]}
+        for r in rows
+    ]
+
+
+def record_session_window(conn: sqlite3.Connection, profile_id: str, session_id: str, window_id: str) -> None:
+    """Called from extension/background.js right after it opens a
+    session's tabs into a new Chrome window, so a later `delete` command
+    (possibly polled by a different extension instance/after a restart)
+    can close that exact window instead of needing to remember it
+    locally. Finally gives the `sessions.window_id` column -- present in
+    the schema since early on, never populated -- a real writer.
+    """
+    conn.execute(
+        "UPDATE sessions SET window_id = ? WHERE profile_id = ? AND id = ?",
+        (window_id, profile_id, session_id),
+    )
+    conn.commit()
 
 
 def build_session_restore_plan(conn: sqlite3.Connection, profile_id: str, session_id: str) -> dict[str, Any]:
@@ -154,8 +222,20 @@ def build_session_restore_plan(conn: sqlite3.Connection, profile_id: str, sessio
     tabs = [{"target_id": r[0], "title": r[2], "domain": r[3]} for r in rows if r[1] == "tab"]
     apps = [{"target_id": r[0], "title": r[2], "app_bundle_id": r[4]} for r in rows if r[1] == "app"]
 
+    label_row = conn.execute(
+        "SELECT label, window_id FROM sessions WHERE id = ? AND profile_id = ?", (session_id, profile_id)
+    ).fetchone()
+
     return {
         "type": "session_restore_plan",
+        "session_id": session_id,
+        "label": label_row[0] if label_row else None,
+        # The Chrome window a prior restore already opened for this
+        # session, if any -- lets the overlay/extension avoid opening a
+        # second duplicate cluster window on a repeat restore click, and
+        # lets a delete command find the right window to close even from
+        # a fresh extension instance. NULL until a real restore happens.
+        "window_id": label_row[1] if label_row else None,
         "tabs": tabs,
         "apps": apps,
         # Always empty -- see module docstring. Reported explicitly
