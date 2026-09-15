@@ -4,6 +4,14 @@ version = "0.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
+# Without this, `cargo run` / `tauri dev` refuses to start at all once a
+# second [[bin]] target exists (tidepool-native-host, below) -- it can no
+# longer guess which binary you meant and errors out instead of picking
+# one. This restores plain `cargo run`/`npm run tauri dev` to mean "run
+# the actual app"; the relay binary is still reachable explicitly via
+# `cargo run --bin tidepool-native-host` or `cargo build --bin
+# tidepool-native-host` exactly as before.
+default-run = "app"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -57,6 +65,22 @@ windows = { version = "0.61", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Gdi",
+    # GetProcessMemoryInfo, for real per-app resource sampling (SPEC.md §8.1).
+    "Win32_System_ProcessStatus",
+    # Taskbar reordering (SPEC.md §9.1): IUIAutomation (COM) to locate real
+    # taskbar buttons and read their AppUserModelID, and SendInput to
+    # simulate the same mouse drag a real user performs to reorder them --
+    # there is no public reorder API, and the backing registry format
+    # (Taskband\Favorites) turned out to be an undocumented, non-trivial
+    # binary structure not safe to reverse-engineer blind (see app_sensor.rs).
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    # App relaunch-by-identity (SPEC.md §10, session restore):
+    # IApplicationActivationManager, the documented, supported way to
+    # launch a packaged (UWP/MSIX) app by AppUserModelID -- there's no
+    # reliable direct CreateProcess-equivalent for these the way there is
+    # for a plain exe.
+    "Win32_UI_Shell",
 ] }
 
 # macOS application focus/idle sensor (SPEC.md §9.1). objc2 + block2 are
@@ -90,6 +114,14 @@ block2 = "0.6"
 # Already pulled in transitively (tauri-build uses it for Info.plist
 # generation), pinned to the same resolved version.
 plist = "1.10"
+# Per-app resource sampling (SPEC.md §8.1): proc_pid_rusage/RUSAGE_INFO_V4.
+# A real, actively maintained crate for this specific libproc API, not a
+# generic wrapper -- used instead of a hand-declared extern "C" (the
+# pattern used elsewhere in this file for a single trivial function, e.g.
+# CGEventSourceSecondsSinceLastEventType) because RUsageInfoV4 is a large
+# (36-field) C struct: a hand-rolled layout carries real risk of silently
+# misreading a field at the wrong offset, unlike a one-line function call.
+libproc = "0.14"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

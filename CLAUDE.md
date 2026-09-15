@@ -143,21 +143,32 @@ ledger, and SPEC.md §6.3's dedicated design pass.
 
 **Saarang (Windows), after current calibration work — Rust/Win32,
 `app_sensor.rs`/`lib.rs`, no extension dependency:**
-1. Taskbar reordering execution (§9.1) — reversible, same decay-based
-   sort as tab groups, manually-positioned items are Tier 0 and never
-   auto-moved. Can be built and tested against synthetic/hardcoded
-   ordering input first, independent of the engine — wire it to the
-   real `dock_order` field once that lands.
-2. Allowlisted graceful-quit execution (§9.1) — always a graceful quit
-   request, never a force-quit; this is a hard requirement, not a
-   nice-to-have. The allowlist itself is a UI/onboarding concept that
-   doesn't exist yet (that's the founder's UI track) — build the
-   execution mechanism now against a simple local placeholder (a
-   hardcoded list or a local config file), clearly marked temporary,
-   swapped for the real onboarding-driven allowlist once UI ships.
-3. Windows app-relaunch-by-identity — spawning a Windows app given its
-   exe path, for session restore (§10) once `sessions.py`'s restore
-   plan is consumed by anything.
+1. **Taskbar reordering execution (§9.1) — done, verified live, with a
+   stated identity-coverage gap.** See "Taskbar reordering (SPEC.md
+   §9.1)" below for the full writeup: built on UI Automation +
+   synthesized mouse drags (the registry-edit approach macOS's
+   `reorder_dock` uses has no safe Windows equivalent — investigated and
+   abandoned, see below) with per-drag verify-and-retry; only
+   `"aumid:..."` (UWP) identities can be matched against a real taskbar
+   button today, an ordinary Win32 app's exe-path identity cannot yet.
+   Not wired to a live caller — same "built and manually verified
+   against synthetic/hardcoded input" status `reorder_dock` started at.
+2. **Allowlisted graceful-quit execution (§9.1) — done, verified live
+   twice.** See "Allowlisted graceful quit (SPEC.md §9.1)" below for the
+   full writeup: always `WM_CLOSE`, never `TerminateProcess`, gated by a
+   placeholder allowlist (real onboarding-driven allowlist doesn't exist
+   yet, same status as Mukil's macOS placeholder). Two real bugs caught
+   and fixed during live testing — a stale exe-path assumption for
+   Notepad (it's actually Store-packaged on current Windows) and a
+   pid-reuse race in the test's own verification logic, not in the
+   execution mechanism itself.
+3. **Windows app-relaunch-by-identity — done, verified live.** See
+   "Windows app-relaunch-by-identity (SPEC.md §10)" below: plain exe
+   paths launch via `Command::spawn`, `"aumid:..."` packaged-app
+   identities go through `IApplicationActivationManager` instead (no
+   direct `CreateProcess` equivalent exists for those). Still waiting on
+   `sessions.py`'s restore plan being consumed by anything — no live
+   caller wired in, same status as items 1-2 above.
 4. **New: real per-app resource sampling (§8.1)** — the engine side of
    this is done now (`resource_cost.py`, `docs/MIGRATION-python-engine.md`-
    style message contract) and waiting on real numbers. Periodically
@@ -225,37 +236,21 @@ dependency, mirrors Saarang's Windows lane exactly:*
    allowlist approach as Saarang's item 2, same hard graceful-only
    requirement.
 3. macOS app-relaunch-by-bundle-id, for session restore.
-4. **New: real per-app resource sampling (§8.1)** — same task as
-   Saarang's item 4 above, same message contract
-   (`resource_cost.py`/`resource_sample`), same "sample only what
-   `app_sensor_macos.rs` already tracks, every few minutes" cadence, same
-   local pid/bundle-id→target_id map needed (mirrors `background.js`'s
-   `tabTargetIds`, which this file has no equivalent of yet). Starting
-   point for the macOS side: `proc_pid_rusage` (libproc, already
-   reachable the same way `CGEventSourceSecondsSinceLastEventType` was
-   declared directly against a framework in this file rather than
-   pulling in a new wrapper crate) with `RUSAGE_INFO_V4` —
-   `ri_resident_size` for memory, `ri_user_time`/`ri_system_time` deltas
-   between two samples for CPU% — verify against your own testing, this
-   is a starting point, not a spec. **Do not attempt a battery/energy
-   number** — macOS's real per-process energy-impact figure (what
-   Activity Monitor's Energy tab shows) comes from an internal API
-   without a clean public equivalent, a meaningfully bigger and separate
-   task; not in scope here, see CLAUDE.md's Current status entry for
-   §8.1 for why.
-5. **New: hover-detection feasibility spike, for a hover-stats UI idea
-   raised this session (not in SPEC.md).** Same task as Saarang's item 5
-   above, mirrored for macOS: the Accessibility API in place of UI
-   Automation. Investigate whether it can reliably enumerate Chrome's
-   tab-strip elements (via its accessibility tree) and the Dock's icon
-   elements, get each one's screen bounds + identifying text/bundle id,
-   and how brittle that is across a real Chrome update — this machine
-   already has `AXIsProcessTrusted` accessibility-permission experience
-   from the native-messaging investigation, which is a head start here.
-   Report findings plainly, "this doesn't work" included — the overlay
-   window itself is a separate, likely UI-track task once/if this is
-   confirmed viable (Tauri can create it cross-platform with no native
-   code; only the hover-detection is genuinely native).
+4. **New: real per-app resource sampling (§8.1) — done, verified live**,
+   see "macOS resource sampling" below for full detail. Used
+   `proc_pid_rusage`/`RUSAGE_INFO_V4` as suggested, via the dedicated
+   `libproc` crate rather than a hand-declared `extern "C"` (unlike
+   `CGEventSourceSecondsSinceLastEventType`'s single-function case, the
+   36-field `RUsageInfoV4` struct carried real risk of a silently-wrong
+   hand-rolled layout). **No battery/energy number was attempted**, per
+   the instruction — see CLAUDE.md's Current status entry for §8.1 for
+   why.
+5. **New: hover-detection feasibility spike — done, verdict: viable.**
+   See "Hover-detection feasibility spike (macOS)" below for full
+   findings. Short version: both Chrome's tab strip and the Dock's icons
+   are reliably enumerable via the Accessibility API, with real bounds
+   and identifying info, and the overlay-window part is confirmed
+   separate, later, likely-UI-track work as expected.
 6. Later, not now: macOS notarization (§14 step 6).
 
 *Lane 2 — extension-side JS, `extension/background.js`, genuinely
@@ -1882,12 +1877,37 @@ naming, per-tab time-share, the dead-group/dead-tab weekly digest, and
 real embeddings-based content analysis (previously top of this list)
 are all done — see above.
 
-1. **§8.1 resource cost, the remaining sensor-side half** — genuinely
-   blocked, not just deprioritized: neither sensor calls any OS
-   process-info API yet, and that capability isn't in either
-   cofounder's current task list. Not an engine-track task once picked
-   up — `resource_cost.py`'s `resource_sample` message contract is
-   ready to receive it. Parked until a sensor track takes it on.
+1. **A new, small bridge message to fix a confirmed, systemic gap in
+   §8.1 resource sampling — genuinely engine-track work, not sensor
+   work, and worth prioritizing.** §8.1's sensor-side half is done now
+   on both platforms (Saarang's `app_sensor.rs`, Mukil's
+   `app_sensor_macos.rs`, both verified live) — but both independently
+   hit, and documented, the identical structural gap: a target's
+   `target_id` is only ever learned from a *completed* dwell's ack
+   (`handle_event`'s response to a real `focus`/`idle` event), so an app
+   that's been continuously focused since the sensor started — no
+   switch, no idle, no lock in between — never gets its `target_id`
+   learned, and can never be resource-sampled no matter how long it
+   stays focused. This is exactly the case someone would most want
+   memory data for (leaving one app, e.g. an IDE or a browser, focused
+   for hours), not an edge case. The same root cause almost certainly
+   affects `extension/background.js`'s `tabTargetIds` too, for the same
+   reason — a tab focused continuously since a service-worker restart
+   never gets re-acked either. Two independent sensor implementations
+   hitting and documenting the same gap is a real signal this belongs
+   here, not as a third independent per-sensor workaround (which would
+   be duplicative and could drift inconsistent across three codebases).
+   **Concrete proposed shape, not prescriptive**: a lightweight
+   `resolve_target` message — takes a bare `target` descriptor (same
+   shape `handle_event`'s `target` field already takes), calls the
+   existing `_resolve_target`/`db.upsert_target` path to find-or-create
+   the target row and return its id, but — unlike `handle_event` —
+   inserts no `events` row and touches no scoring/graph/session state at
+   all. Purely "give me this identity's id if it exists, or create it,"
+   decoupled from "a dwell happened." Each sensor would call this once
+   per currently-tracked-but-unresolved identity per sample tick (cheap
+   and infrequent, same cadence as the sampling tick itself), not on
+   every observation.
 2. **The empty-group question, downgraded but not fully closed** — Lane
    2's `organize_plan` execution (see "Extension-side execution" below)
    resolved the user-facing half: Chrome has no concept of an empty tab
@@ -2105,6 +2125,432 @@ page produced a back-to-back sequence of ~0.9s slices covering the whole
 span with no gaps — exactly the fix working (before it, this same
 scenario would have logged zero events for the entire span, since every
 150ms reset would restart the clock before it ever reached 750ms).
+
+**Real per-app resource sampling (SPEC.md §8.1).** The engine side
+(`engine/tidepool_engine/resource_cost.py`) was already done and tested;
+this is the Windows sensor's side of the contract — every
+`RESOURCE_SAMPLE_INTERVAL_MS` (3 minutes, comfortably under
+`resource_cost.py`'s `SAMPLE_STALENESS_MS` 15-minute tolerance), a second
+windowless timer (`resource_sample_timer_proc`, its own distinct timer
+id, separate from the 1s idle-poll timer) samples memory and CPU% for
+*only* the currently-focused app and sends one `resource_sample` message
+`{"type": "resource_sample", "target_id", "ts", "memory_bytes",
+"cpu_percent"}`. Deliberately scoped to just the current focus, not every
+app ever seen this session: sampling needs a live pid, and the only pid
+this sensor ever has on hand is whatever's currently (or was most
+recently) foreground — there's no process enumeration here, matching the
+explicit intent that this sensor never needs to look past what its own
+focus-tracking already knows about.
+
+Two new pieces of state make this possible:
+- `target_ids: HashMap<String, String>`, mapping an app identity to the
+  engine's own target id — the same idea as `background.js`'s
+  `tabTargetIds` map for tabs. `send_event` didn't previously look at its
+  own response at all (every prior call site only checked for `Err`);
+  it now reads `target_id` out of every ack (`focus` and `idle` alike)
+  and keeps this map current. `resource_sample_timer_proc` looks a
+  target up here before sampling — if a fresh app hasn't had its first
+  ack yet, that tick is skipped rather than sent without a target
+  reference. **`target_id` is a string (`targets.id` is `TEXT PRIMARY KEY`
+  in the schema, not an integer)** — the first implementation assumed
+  `i64` and parsed every ack with `as_i64()`, which silently returned
+  `None` every time since the field is actually a JSON string. This
+  produced no errors anywhere (a bad parse just looks like "no target_id
+  in the response yet"), so it went unnoticed until live testing showed
+  `target_ids` stayed permanently empty (`known: []`) no matter how many
+  real focus/idle events had already succeeded. Caught by temporarily
+  adding diagnostic logging at each of `resource_sample_timer_proc`'s
+  early-exit points rather than continuing to guess from the outside.
+- `prev_cpu_sample: HashMap<u32, (u64, u64, i64)>` (pid → kernel/user CPU
+  time in 100ns units, wall-clock ms), since `GetProcessTimes` only ever
+  reports cumulative time since process start — an actual CPU% needs two
+  readings and the wall-clock gap between them, so the first sample for
+  any given pid reports memory only (no `cpu_percent` yet) and the
+  second one onward reports both.
+
+Win32 specifics: `GetProcessMemoryInfo`'s `WorkingSetSize` for memory
+(matching what Task Manager shows as an app's "Memory", not a
+commit/page-file figure) needs `OpenProcess` with `PROCESS_VM_READ`
+added to the usual `PROCESS_QUERY_LIMITED_INFORMATION` — the only place
+in this file that needs more than query-only access. CPU% is normalized
+by `GetSystemInfo`'s `dwNumberOfProcessors` to a 0-100 range representing
+share of *total* system capacity (modern Task Manager's convention), not
+0-100 per core. Per the original task brief, no attempt is made at a
+battery/energy number — Windows' real per-process energy estimate goes
+through niche, undocumented-adjacent ETW power-estimation APIs, a
+meaningfully bigger and separate task, not in scope here.
+
+**A real, structural gap surfaced during verification, still open.** A
+target's id is only ever learned from a *completed* dwell's ack — so an
+app that stays continuously focused with no switch/idle/lock in between
+never gets its `target_id` learned, and can never be resource-sampled no
+matter how long it stays focused (a genuinely common case: leaving
+Chrome focused for a long stretch is exactly when you'd most want memory
+data on it). Not fixed here — the clean fix likely needs something
+engine-side (e.g. a lightweight "resolve this target" message that
+doesn't record activity), which wasn't attempted given the engine side
+of this contract is meant to be frozen/tested territory for this task.
+Worth raising with whoever owns the engine side.
+
+Verified live end-to-end (temporarily dropping `RESOURCE_SAMPLE_INTERVAL_MS`
+to 20s during testing, restored to 3 minutes afterward): real samples
+landed for VS Code with sensible values — memory climbing naturally
+(38.4MB → 38.9MB → 39.4MB across three ticks) and CPU% computing
+correctly from the second sample onward (0.11%, then 0.04%), with the
+first sample correctly reporting memory only.
+
+`AppIdentity` gained a `pid` field to carry the resolved real process
+(for a UWP app, the hosted app's pid from `resolve_hosted_pid`, never the
+shared frame host's) through to the sampling timer. This required
+switching `AppIdentity` from `#[derive(PartialEq)]` to a manual impl that
+deliberately excludes `pid` from equality — `pid` is bookkeeping for
+resource sampling, not part of what makes an app a *different* app for
+flush-on-switch purposes, and including it would have made a bare pid
+change (same identity, same title) spuriously register as a switch.
+
+## Windows app-relaunch-by-identity (SPEC.md §10) — done, verified live
+
+`app_sensor.rs`'s `relaunch_app_by_identity(identity: &str)` is the
+Windows execution side of session restore's `session_restore_plan.apps`
+(`sessions.py`'s `build_session_restore_plan`) — same "no translation
+needed, the plan's identity is this file's own `AppIdentity.identity`
+convention" relationship macOS's `relaunch_app_by_bundle_id` has to its
+own plan entries. Not wired to a live caller yet, same status as every
+other Actions-section function in this file — `session_restore_plan`
+itself has nothing consuming it on either platform today.
+
+**Two genuinely different launch mechanisms behind one identity space,
+unlike macOS's single `openApplicationAtURL` call for both cases.** A
+plain exe-path identity launches directly via
+`std::process::Command::spawn` — running the exe *is* launching the app,
+no different from a user double-clicking it. A `"aumid:..."` identity
+(packaged/UWP apps) goes through
+`IApplicationActivationManager::ActivateApplication` instead — the
+documented, supported way to launch a package by AppUserModelID; there's
+no reliable direct `CreateProcess` equivalent for these, since
+activation involves the package manifest, not just running a binary.
+Reused this file's own `AppIdentity` convention as the dispatch key
+(`"aumid:"` prefix present or not) rather than inventing a new one.
+
+**Verified live, both paths** (`cargo test --lib
+relaunch_app_by_identity_manual_verification -- --ignored --nocapture`,
+`#[ignore]`d — launches real processes): relaunching
+`"aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"` produced a real
+Calculator window within the poll window, confirmed via the same
+`EnumWindows`-based identity match `request_graceful_quit` uses (and
+cleaned up by calling `request_graceful_quit` on it directly — a real
+integration check that the two mechanisms agree on Calculator's
+identity, not just that each works in isolation); relaunching
+`"C:\Windows\System32\charmap.exe"` (Character Map, a genuine ordinary
+Win32 binary — unlike Notepad/Calculator on this machine, which both
+turned out to be Store-packaged, see "Allowlisted graceful quit" below)
+produced a real window the same way. Both attempts succeeded on the
+first try, with no live bugs surfacing this time (contrast with
+graceful-quit's two live-caught bugs) — a genuinely clean spike, still
+reported plainly rather than assumed. Clean build and
+`cargo clippy -- -W clippy::all`; no leftover processes after either
+test.
+
+## Allowlisted graceful quit (SPEC.md §9.1) — done, verified live twice
+
+`app_sensor.rs`'s `request_graceful_quit(identity: &str)` mirrors
+Mukil's macOS `request_graceful_quit` exactly in contract: refuses
+anything not on `PLACEHOLDER_QUIT_ALLOWLIST` outright (same
+placeholder-until-onboarding-ships status as his), and when allowed,
+**always sends `WM_CLOSE`, never `TerminateProcess`** — the literal
+Win32 equivalent of clicking a window's own close button, so an app with
+unsaved work gets its normal save-changes prompt and can refuse the
+close itself, satisfying §9.1's hard "always graceful, never force"
+requirement the same way `NSRunningApplication.terminate()` does on
+macOS.
+
+**Identity resolution was already half-built and just needed
+factoring out.** `foreground_app()` already computed exactly the right
+identity (AUMID-preferred, exe-path-fallback, UWP-frame-host-aware) for
+whatever's currently focused — pulled that logic out into
+`identity_for_hwnd(hwnd) -> Option<(String, u32)>` so
+`request_graceful_quit` can resolve identity for *any* top-level window
+found via `EnumWindows`, not just the foreground one. `foreground_app`
+itself is now a two-line wrapper around it — pure refactor, no behavior
+change, confirmed by the full existing test suite still passing
+unchanged.
+
+**A real, live-caught bug in the placeholder allowlist itself, not in
+the execution mechanism**: the allowlist's Notepad entry was originally
+the classic `C:\Windows\System32\notepad.exe` path, mirroring
+TextEdit/Calculator's plain-bundle-id form on macOS. A live test
+(spawn real Notepad, request its quit, assert it exited) failed
+immediately with "not currently running" — not because the mechanism
+was broken, but because **on a real Windows 11 build, launching
+`notepad.exe` actually starts the modern, Store-packaged Notepad app**
+(`Microsoft.WindowsNotepad`), which this file's own identity resolution
+correctly reports as `aumid:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`
+— the classic exe path is a stale assumption on current Windows, not
+something a static read of the code would have caught. Fixed by
+correcting the allowlist entry to the AUMID form; re-ran the same live
+test clean afterward (spawned real Notepad, closed it gracefully,
+confirmed exit code 0).
+
+**A second real bug, this time in the test's own verification, not in
+`request_graceful_quit`.** The Calculator counterpart test (also
+exercises `resolve_hosted_pid`'s UWP path, unlike Notepad's simpler
+directly-packaged case) initially checked "is it still running" by
+re-opening a fresh handle via `OpenProcess(pid)` a fixed delay after
+requesting the quit. This produced a real, live false failure:
+Calculator had genuinely exited (independently confirmed via `tasklist`
+at the same moment), but Windows had already recycled its pid number for
+an unrelated process by the time the fresh `OpenProcess` call ran, so
+the check succeeded against the wrong process entirely and reported
+"still running." Fixed by opening one handle to the real pid *before*
+requesting the quit and calling `WaitForSingleObject` on that same
+held-open handle afterward — a kernel handle keeps referring to the
+same process object regardless of pid reuse, unlike re-opening by pid
+number after the fact. (`request_graceful_quit` itself was never at
+risk of this specific race, since it only ever reads a pid within one
+single live `EnumWindows` pass and acts on it immediately — this was
+purely a test-verification hazard, worth remembering given resource
+sampling's own pid-reuse caveat elsewhere in this file describes a
+related but distinct risk.) Re-ran clean afterward: Calculator's real
+hosted pid (behind `ApplicationFrameHost.exe`, exercising
+`resolve_hosted_pid`) closed and was confirmed exited via the
+race-free check.
+
+**Verified live, both allowlist entries, both passing (`cargo test --lib
+request_graceful_quit_manual_verification -- --ignored --nocapture`,
+`#[ignore]`d — spawns and closes real processes, not run by normal
+`cargo test`)**: a freshly spawned Notepad closed gracefully (exit code
+0), and a freshly spawned Calculator (through its UWP host) closed and
+was confirmed exited via a held process handle. A third, non-ignored
+test confirms the hard allowlist gate itself: an arbitrary identity not
+on the list is refused outright, nothing touched. Full build and
+`cargo clippy -- -W clippy::all` both clean; no leftover processes after
+either live test.
+
+## Taskbar reordering (SPEC.md §9.1) — real, with a stated identity-coverage gap
+
+`app_sensor.rs`'s `reorder_taskbar(desired_order: &[String])` is the
+Windows execution side of §9.1's "fully reversible, same decay-based
+sort as tab groups" requirement — the engine's own `dock_order` (already
+done, see "Current status") is ready to feed it, but nothing calls this
+function yet, same "built and manually verified against
+synthetic/hardcoded input, no live caller wired in" status Mukil's
+`reorder_dock` started at.
+
+**The macOS approach (edit `com.apple.dock.plist` directly) does not
+have a safe Windows equivalent, investigated and abandoned before
+writing any production code.** The closest analog, the registry value at
+`HKCU\...\Explorer\Taskband\Favorites`, was probed with a throwaway spike
+(not part of the codebase): it's an undocumented binary blob, and unlike
+the mac plist (a decade of precedent from tools like `dockutil`), the
+first bytes here don't parse as a valid shell-item-list size header the
+way a naive port of the mac approach assumes — the buffer's raw bytes
+show embedded strings/markers consistent with a materially more complex,
+Windows-version-dependent structure. Reverse-engineering it correctly
+enough to safely rewrite would be a real, open-ended task, and guessing
+wrong means writing a corrupted value back to the user's actual live
+pinned taskbar — a meaningfully worse failure mode than the mac case
+(recoverable there, not obviously here). Decided not to pursue this
+further rather than gamble on it; reported the finding plainly rather
+than quietly forcing a guess into place.
+
+**What's built instead: UI Automation to locate real taskbar buttons
+(the same mechanism already proven in the hover-detection spike below)
+plus `SendInput` to synthesize the same mouse drag a real user performs
+to reorder an icon by hand** — there's no reorder API either, but this
+never touches an undocumented data format. A second live spike (also
+throwaway) surfaced a real, load-bearing problem before any production
+code was written: **the first synthesized drag attempt silently failed
+to register as a drag at all** — no error, order unchanged — and a
+naive fire-and-forget implementation's own "verify, then restore"
+logic mistook that non-event for success, then performed what it
+thought was a restore drag but was actually the *first real* silent
+swap, leaving the real taskbar changed. Caught immediately from the
+printed diagnostic output and manually corrected with one more drag,
+confirmed via a fresh UI Automation read. This is why `reorder_taskbar`
+verifies every single drag against a fresh UI Automation read and
+retries up to `MAX_DRAG_RETRIES` (3) before giving up, rather than
+trusting a drag "must have" worked — the fully-reversible guarantee is
+only real if the function actually knows what state it's in after every
+step, not just what it expects.
+
+**Algorithm: bubble-sort via adjacent swaps within the matched
+subsequence, never a multi-slot drag.** Only an adjacent-icon drag has
+ever been verified live; a drag spanning several intervening icons in
+one motion is a different, untested physical action (unclear whether
+Windows would insert-and-shift the same way tab reordering does, or
+behave some other way), so `reorder_taskbar` deliberately only ever
+performs the one primitive confirmed to work, repeated as many times as
+needed, with a bounded total-swap ceiling so an unexpectedly
+inconsistent state can't spin forever. Verified live end-to-end: a real
+test (`reorder_taskbar_manual_verification`, `#[ignore]`d — manipulates
+the real taskbar, not run by normal `cargo test`) captured this
+machine's actual pinned order for two real UWP apps (Store, myHP),
+swapped them, confirmed the swap via a fresh read, then restored the
+original captured order — `cargo test --lib
+reorder_taskbar_manual_verification -- --ignored --nocapture` passed
+clean, both the swap and the restore individually confirmed by
+`reorder_taskbar`'s own drag-verify-retry loop, not assumed.
+
+**A real, reproducible bug found later, from running the full live test
+suite in sequence rather than each test in isolation — not caught by
+any single test passing on its own.** Running every `#[ignore]`d live
+test back-to-back (as a "make sure nothing regressed across all three
+Windows Actions tasks" sweep, after app-relaunch-by-identity shipped)
+reliably failed `swaps_two_adjacent_pinned_uwp_apps_and_restores_them`
+with "did not visibly take effect after 3 attempts" — reproducible
+twice in a row in that exact sequence, but passing clean every time when
+run alone. The trigger: immediately preceding it in the sequence,
+`relaunches_calculator_by_aumid` opens and then closes a real Calculator
+window, whose taskbar icon appearing and disappearing shifts every
+button to its right — real, ordinary taskbar layout churn, exactly the
+kind of thing `reorder_taskbar` needs to tolerate happening around it in
+real use, not a test-harness artifact. First checked whether the failed
+test had corrupted anything: it hadn't (a fresh read confirmed Store and
+myHP were still in their original, pre-test order) — the failure was an
+honest "couldn't do it" report, not silent damage.
+
+**Root cause: the retry loop reused the same screen coordinates across
+all `MAX_DRAG_RETRIES` attempts instead of re-reading them fresh each
+time.** `from`/`to` were computed once per swap, before the retry loop,
+from a single `enumerate_taskbar_buttons` call — if the taskbar's layout
+shifted between that read and a later retry (exactly what Calculator's
+icon churn does), every retry dragged to the same now-stale coordinates
+and failed identically, all three times, since nothing about a "retry"
+was actually different from the attempt that had already failed. Fixed
+by re-resolving both endpoints' current positions immediately before
+every individual drag, not just re-checking the *result* fresh
+afterward (the result-checking half was already correct — this was
+purely an input-staleness bug on the other side of the same loop).
+Verified: reran the exact failing sequence twice in a row afterward,
+both times all 6 live tests (this one plus graceful-quit's two and
+app-relaunch's two) passed clean — the fix held under the same real
+interference that broke it before, not just in isolation. Worth keeping
+in mind for any future testing here: a function whose live tests each
+pass individually can still have a real bug that only shows up under
+back-to-back, sequential live runs — run the whole suite together
+occasionally, not just one test at a time.
+
+**A real, honest difference from `reorder_dock`'s guarantee, stated
+rather than silently assumed away**: because this drags real icons past
+each other on a real, physical timeline instead of rewriting a data
+structure atomically, an untouched icon sitting *between* two reordered
+icons gets bumped by one slot as a side effect of the drag passing over
+it — its position relative to *other* untouched icons is preserved, but
+its exact absolute slot isn't guaranteed. Not expected to matter in
+practice since `ordering.compute_dock_order` already keeps Tier 0 apps
+as a contiguous block ahead of everything reorderable (so the
+interspersed case this describes shouldn't arise from real `dock_order`
+output) — but it's a real property of this mechanism, not present in the
+mac version, and worth knowing if it ever does show up.
+
+**A real, stated identity-coverage gap: only `"aumid:..."`-style
+identities (UWP apps) can be matched against a real taskbar button
+today — an ordinary Win32 app's exe-path identity cannot, yet.** Each
+taskbar button's UI Automation `AutomationId` takes the literal form
+`"Appid: <value>"` on this Windows 11 build, where `<value>` is the same
+AppUserModelID Windows uses for taskbar grouping — confirmed live
+(Calculator's button showed `Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`,
+matching `AppIdentity.identity`'s own `"aumid:"` value for the same app
+exactly). For an ordinary Win32 app this `<value>` is a *different*
+string than the exe path `AppIdentity.identity` stores for it — Chrome's
+button showed `"Chrome"`, Edge's showed `"MSEdge"`, neither resembling a
+path. Tried bridging this with the public, documented
+`SHGetPropertyStoreForWindow`/`PKEY_AppUserModel_ID` API against a live
+window directly (a third throwaway spike): it correctly reproduced
+`"Chrome"`/`"MSEdge"`/Calculator's AUMID, but **came back empty for
+Visual Studio Code**, even though VS Code's own taskbar button plainly
+showed `"Microsoft.VisualStudioCode"` via UI Automation — so a live
+window's own property store is not a reliable stand-in for what the
+taskbar actually displays, for every app. Bridging exe-path identities
+to this function's `app_id` space is a real, still-open task, not solved
+here and not safe to assume solved by that one API call alone; until
+it's built, a `dock_order` entry for an ordinary Win32 app simply won't
+be found among real buttons and is silently skipped, the same
+permissive "not currently present" handling `reorder_dock` already uses
+for a bundle id that isn't pinned.
+
+## Hover-detection feasibility spike (Windows)
+
+Same question as Mukil's macOS spike above: can UI Automation reliably
+enumerate Chrome's tab strip and the taskbar's buttons for a hover-stats
+popup, with real bounds + identifying info? **Verdict: viable for both.**
+Investigated with a throwaway `src/bin/uia_spike.rs` (COM `IUIAutomation`
+via the `windows` crate's existing `Win32_UI_Accessibility` bindings, no
+new dependency beyond a temporary `Win32_System_Com` feature flag for
+`CoCreateInstance`) — written, run against this machine's real Chrome and
+taskbar, then deleted; not part of the codebase.
+
+**The taskbar worked immediately, no surprises.** `FindWindowW`'s
+`Shell_TrayWnd` class → `IUIAutomation::ElementFromHandle` →
+`FindAll(TreeScope_Descendants, TrueCondition)`, filtered to
+`ControlType == UIA_ButtonControlTypeId`, returned every real pinned and
+running app's taskbar button with a usable `Name` (e.g. `"Visual Studio
+Code - 1 running window"`, `"Google Chrome - 1 running window pinned"`)
+and a real `BoundingRectangle`, in ~50-180ms for 39 real descendants.
+
+**Chrome's tab strip also works, and works well — once you're looking at
+the right window.** `ControlType == UIA_TabItemControlTypeId` returns one
+element per real open tab, each with a real title as `Name` and a real
+per-tab `BoundingRectangle` — no lazy-accessibility-tree activation step
+was needed (unlike a documented concern for some other automation tools
+against Chrome). Bonus, unplanned discovery: Chrome's own accessible tab
+name already appends `"- Memory usage - N MB"` for tabs it's flagged as
+using significant memory, and `"Discarded"`/`"Sleeping"` for backgrounded
+ones — Chrome is already surfacing something adjacent to a hover-stats
+idea itself, for free, in the same call.
+
+**A real complication, caught during testing, not by inspection**: a
+first pass returned *zero* tabs and looked like a genuine dead end —
+`FindWindowW(Chrome_WidgetWin_1)` only ever returns the *first* window of
+that class in Z-order, and Chrome creates several (popups, bubbles,
+every real browser window), so the one grabbed wasn't necessarily a real
+browser window with real tabs. Fixed by enumerating *all* visible,
+titled `Chrome_WidgetWin_1` windows via `EnumWindows` and trying each —
+real tabs then appeared correctly. **A second, more durable complication
+surfaced by that fix**: `Chrome_WidgetWin_1` is not unique to Chrome at
+all — Edge (also Chromium) and several Electron-based apps already
+running on this machine (VS Code, Spotify, Claude's desktop app) *also*
+register top-level windows under this exact class name, since it's
+Chromium's own internal default widget class, not something specific to
+the Chrome browser. Walking one of those non-browser windows for
+`TabItem` elements just harmlessly returns zero matches (verified — VS
+Code, Spotify, and Claude all correctly returned nothing), so this isn't
+a correctness bug, but a real implementation must still gate on the
+window's owning process (`is_browser_exe`/`BROWSER_EXE_NAMES`,
+already built for the tab-title signal, see above) *before* attempting a
+tab-strip walk — both to avoid wasted work (Spotify's full tree was 1680
+descendants, 484ms, for a window that was never going to have tabs) and
+because class name alone provably cannot distinguish "real Chrome
+window" from "some other Chromium-based app's window."
+
+**Permission reality: none needed, no story to build here at all.**
+Unlike the macOS spike's `AXIsProcessTrusted()` requirement (a real,
+user-facing Accessibility grant tied to the exact calling binary), this
+ran as a completely ordinary, unelevated process — no manifest change,
+no consent dialog, no per-binary trust list. UI Automation on Windows is
+available to any process by default for reading another app's UI (the
+same reason screen readers need no special install-time permission
+either).
+
+**Brittleness across a future Chrome update** can't be tested directly
+from a single installed version — but `UIA_TabItemControlTypeId` is a
+documented core UIA control pattern real assistive technology has relied
+on for years, and the search here matches by control type + owning
+process, not a fixed tree path or index, which is the same resilience
+approach the macOS spike converged on independently.
+
+**Verified live against real, currently-running windows** — not a
+synthetic test: a real multi-tab Chrome window (20 real tabs, several
+showing Chrome's own live memory annotations), a second real Chrome
+window, a real Edge window (confirming Edge shares this same approach),
+and three real non-browser Chromium-based apps correctly returning zero
+false positives.
+
+**Not done here, correctly out of scope, same as the macOS spike**: the
+overlay window itself — separate, later, likely the founder's own UI
+track (Tauri can build an always-on-top borderless window cross-platform
+with no native code; only the hover-detection this spike covers needed
+native calls).
 
 ## The macOS app sensor
 
@@ -2419,3 +2865,174 @@ restore opens the right `https://<domain>` URL. This is real confidence
 in the logic, but not a substitute for a real loaded extension against
 real Chrome tab-group behavior — that verification is still open,
 pending the one manual click above.
+
+## macOS resource sampling (SPEC.md §8.1)
+
+`app_sensor_macos.rs` now samples real per-app memory/CPU and reports it
+with the exact `resource_sample` contract `resource_cost.py` already
+defined (`{"type": "resource_sample", "target_id", "ts", "memory_bytes",
+"cpu_percent"}`) — the sensor-side half of §8.1 that was "genuinely
+blocked" per the engine track's own framing.
+
+**A new local map this sensor didn't have before, mirroring
+`background.js`'s `tabTargetIds`.** Until now, `send_event`'s successful
+response was discarded outright — this sensor never learned the real
+`target_id` the engine resolved for a given app. `send_event` now reads
+the ack and records `bundle_id -> target_id` in
+`SensorState.bundle_id_to_target_id`; refactored the connect/send/
+error-handling boilerplate into a shared `send_to_engine` helper first
+(`send_event` and the new `send_resource_sample` both call it) rather
+than duplicating it. A resource sample can only ever be reported for a
+bundle id this map already has an entry for — an app never focused this
+session has nothing to attach a sample to, same "only act on what's
+actually known" principle as `flushCurrentFocus`/`onRemoved` in
+`background.js`.
+
+**Sampling runs on its own independent timer** (`RESOURCE_SAMPLE_INTERVAL_MS`,
+3 minutes, a starting guess in the same spirit as the engine's own
+`SAMPLE_STALENESS_MS`), deliberately decoupled from focus-switch/idle-poll
+cadence — resource cost matters most for apps sitting idle in the
+background, not just whatever's currently focused, so every tracked
+bundle id gets sampled every tick regardless of focus state. Routed
+through the same `SensorMsg`/worker-thread architecture as everything
+else in this file (a new `SampleTick` message from a third lightweight
+ticker thread), not a separate thread with its own state — keeps
+`bundle_id_to_target_id` and the CPU-delta bookkeeping below confined to
+the one thread that already owns all mutable sensor state, same
+reasoning as the existing idle-poll thread.
+
+**Memory is instantaneous (`ri_resident_size`); CPU% needs two samples.**
+`ri_user_time`/`ri_system_time` are cumulative nanosecond counters since
+process start, not a rate — a single reading says nothing about *recent*
+usage. `SensorState.resource_tracking` keeps the last `(pid, cpu_time_ns,
+sampled_at)` per bundle id; CPU% is `Δcpu_time / Δwall_time × 100` against
+the previous sample for the *same* pid. A pid mismatch (the app quit and
+relaunched since the last sample) resets the baseline instead of
+computing a nonsensical delta across two unrelated processes' histories —
+the first sample after a relaunch always reports memory only, with a real
+CPU% following on the next tick. Deliberately **not** clamped to 100%: a
+multi-threaded process can legitimately exceed one core's worth of CPU
+(Activity Monitor shows exactly this, e.g. "150%"), and clamping would
+misrepresent a genuinely CPU-heavy app as merely fully loaded.
+
+**Chose the `libproc` crate over a hand-declared `extern "C"`**, unlike
+this file's existing `CGEventSourceSecondsSinceLastEventType` precedent.
+That precedent is a single trivial function with no struct involved;
+`RUSAGE_INFO_V4` is a 36-field C struct, where a hand-rolled layout
+carries real risk of silently misreading a field at the wrong byte
+offset rather than erroring loudly — exactly the kind of correctness risk
+worth a real, actively-maintained, purpose-built dependency for, not the
+"avoid a dependency for four function calls" case that justified going
+straight to the framework elsewhere in this file. Brings in `bindgen`/
+`clang-sys` as build-time-only dependencies (needs a working `clang` at
+build time, already satisfied by Xcode Command Line Tools, which Rust on
+macOS requires anyway) — no runtime cost, no shipped-binary size impact.
+
+**Verified live against a real running engine and cross-checked against
+`ps`**: real memory readings for Finder (~46MB), Safari (~190-210MB), and
+FaceTime (~130MB) matched `ps aux`'s RSS column closely (FaceTime matched
+to within 1MB); the first sample for each app correctly reported
+`cpu_percent: null` with only `memory_bytes` set, and every sample after
+that reported a real, small (0.01-0.2%) CPU% consistent with mostly-idle
+apps; sampling correctly continued for a backgrounded app (FaceTime, not
+part of any deliberate test action) that had a target_id from an earlier
+real focus event, confirming "sample everything tracked, not just the
+focused app" actually behaves that way.
+
+## Hover-detection feasibility spike (macOS)
+
+Mirrors Saarang's Windows spike (UI Automation): can the Accessibility
+API reliably enumerate Chrome's tab strip and the Dock's icons for a
+hover-stats popup, with real bounds + identifying info? **Verdict:
+viable for both, with a documented performance characteristic worth
+knowing before building on it — not a "this doesn't work," but also not
+zero-cost.**
+
+**Chrome's tab strip is real, and reachable — once you look deep
+enough.** Each open tab is an `AXRadioButton` with `AXSubrole ==
+"AXTabButton"`, grouped under an `AXTabGroup`, with a real `AXTitle`
+(the page title — sometimes suffixed with Chrome's own "- Memory usage -
+N MB" text, apparently for tabs Chrome itself has flagged as inactive/
+memory-heavy, an incidental but relevant discovery for a hover-stats
+idea since Chrome is already surfacing something similar itself),
+`AXValue` (selected/not), and real `AXPosition`/`AXSize` in global screen
+coordinates via `AXValueGetValue` — the same coordinate frame
+`CGEventGetLocation` reports the cursor in, so a straight rectangle-
+containment check is all hit-testing needs, no coordinate translation.
+**Correction to an initial wrong hypothesis, recorded so it isn't
+repeated**: an early shallow (depth-3/5) tree walk found nothing but
+window-chrome buttons and briefly looked like Chrome needed some
+explicit "enable full accessibility" trick (`AXEnhancedUserInterface`,
+which in fact failed with `kAXErrorNotImplemented` when tried) — the
+real explanation, confirmed by going deeper, is far more mundane: the
+toolbar and tab strip simply sit ~6-8 plain `AXGroup` levels deep under
+the window (Chrome's Views framework nests containers heavily), not that
+any special activation call was required. A real implementation should
+search recursively for `AXSubrole == "AXTabButton"` rather than assume
+any fixed depth.
+
+**The Dock is simpler and cleaner than Chrome**: `AXUIElementCreateApplication(dockPid)`
+→ one `AXChildren` → one `AXList` → each icon is an `AXDockItem` (subrole
+`AXApplicationDockItem`/`AXSeparatorDockItem`/`AXTrashDockItem`), with
+`AXTitle`, real `AXPosition`/`AXSize`, and — better than expected —
+`AXURL` giving the actual `.app` bundle file URL directly (e.g.
+`file:///System/Applications/Mail.app/`), from which a real bundle
+identifier is resolvable even for an app that *isn't currently running*
+(a pinned-but-quit Dock icon has no `NSRunningApplication` to match
+against by pid, but does still have this). `AXIsApplicationRunning` is
+also directly available per item, no separate cross-reference needed. No
+lazy-tree/depth surprise here at all — the full list is immediately
+present two levels down.
+
+**Performance: a real, reusable-cache pattern, not a per-mouse-move
+scan.** A cold recursive tab-strip walk took ~95-160ms; every call after
+that against the same window dropped to 5-12ms regardless of tab count
+(measured at both 3 and 23 real open tabs) — consistent with Chrome
+caching parts of its own accessibility tree internally after first
+access, not something this investigation's code did itself. The Dock
+scan was fast from the start (~1-16ms for 32 real icons). **The real
+implication for a hover feature: cache each tab/icon's bounds once (or
+refresh on a relevant event/short timer), and do the actual per-mouse-
+move hit-test as a cheap in-memory rectangle check against that cache —
+never re-walk the live accessibility tree on every mouse movement.** This
+is a design constraint to build around, not a viability blocker.
+
+**Permission reality, worth knowing before anyone else hits this**:
+`AXIsProcessTrusted()` requires the *exact calling binary* to be granted
+Accessibility access in System Settings — granting a parent/wrapper
+process (in this investigation's case, "Claude Code," the terminal
+session's ultimate parent) did **not** extend trust to a `python3`
+child process it spawned; the actual interpreter binary
+(`/Library/.../bin/python3.14`) had to be added to the Accessibility
+list directly, by its real resolved path, before `AXIsProcessTrusted()`
+flipped to true and real cross-process AX calls stopped failing with
+`kAXErrorCannotComplete` (-25204 — notably *not* the more obviously-named
+`kAXErrorAPIDisabled`, a real, documented Apple API quirk worth
+recognizing on sight rather than debugging from scratch). Whatever
+process ends up making these calls for real (the Tauri GUI app itself,
+presumably) will need its own real, signed identity added the same way
+during onboarding — this is exactly the permission flow SPEC.md's own
+onboarding step already anticipates asking for, not new friction this
+feature invents.
+
+**Verified live against real running Chrome (23 real tabs) and the real
+Dock (32 real icons)**, including a genuine positive hit-test: the
+user's real mouse, hovering a real Dock/Chrome element, correctly
+matched against that element's live `AXPosition`/`AXSize` bounds via a
+plain rectangle-containment check.
+
+**Not done here, correctly out of scope**: the overlay window itself.
+Per the spike's own framing, that's separate, later, and likely the
+founder's own UI track — Tauri can create an always-on-top borderless
+window cross-platform with no native code; only the hover-detection
+this spike covers is genuinely native. **Brittleness across a real
+future Chrome update** is inherently something this pass can't test
+directly (there's only one Chrome version installed right now) — the
+specific subrole names (`AXTabButton`, `AXTabGroup`) and the Dock's
+`AXDockItem` structure are informed by community precedent (accessibility
+tools and screen-reader compatibility work have relied on this exact
+Chrome hierarchy for years, and `AXDockItem` has been stable since early
+Mac OS X accessibility APIs), not a guarantee — treat the recursive-
+subrole-search approach (not a fixed depth or fixed child index) as the
+resilience measure that already follows from this pass's own findings,
+not something still to design.

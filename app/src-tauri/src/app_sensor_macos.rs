@@ -57,12 +57,14 @@
 //! independent tracks that never touch the same file (see `lib.rs`'s
 //! module declarations and CLAUDE.md's "Who's building what").
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::ptr::NonNull;
 use std::sync::mpsc;
 
 use block2::RcBlock;
+use libproc::pid_rusage::{pidrusage, RUsageInfoV4};
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
@@ -92,6 +94,15 @@ const MIN_FOCUS_DURATION_MS: i64 = 750;
 // How long with no keyboard/mouse input before the user counts as idle.
 // Untuned starting point, matches the Windows sensor's identical value.
 const IDLE_THRESHOLD_MS: i64 = 3 * 60 * 1000;
+
+// How often to sample per-app resource usage (SPEC.md §8.1) -- "every
+// few minutes," deliberately decoupled from focus-switch/idle-poll
+// cadence entirely, since resource cost matters most for apps sitting
+// idle in the background, not just the currently-focused one. Starting
+// guess, same spirit as the engine's own SAMPLE_STALENESS_MS
+// (`resource_cost.py`, 15 minutes) -- frequent enough that a sample is
+// very unlikely to go stale between ticks under normal operation.
+const RESOURCE_SAMPLE_INTERVAL_MS: u64 = 3 * 60 * 1000;
 
 // Screen lock/unlock has no AppKit-level notification (NSWorkspace only
 // covers whole-system sleep/wake, not session lock, which is a separate
@@ -224,19 +235,38 @@ fn foreground_app() -> Option<AppIdentity> {
     Some(AppIdentity { identity, title })
 }
 
-/// Sends one event, (re)connecting to the engine first if needed. Per
+/// (Re)connects to the engine first if needed, sends `value`, and
+/// returns the parsed response if the round trip succeeded. Per
 /// migration doc §2.3/native_host.rs, "engine not running" is a real,
-/// expected state -- drop the event rather than buffering it; the next
-/// send will simply try again. Only ever called from the dedicated
-/// background thread in `spawn()`, never from the main thread.
-fn send_event(client: &mut Option<EngineClient>, kind: &str, app: &AppIdentity, ts: i64, duration_ms: Option<i64>) {
-    if client.is_none() {
-        *client = EngineClient::connect().ok();
+/// expected state -- drop the message rather than buffering it (the
+/// next call will simply try to reconnect); `context` is only for the
+/// error log, describing what was being sent. Shared plumbing between
+/// `send_event` (which needs the response to learn a target_id) and
+/// `send_resource_sample` (which doesn't need anything back). Only ever
+/// called from the dedicated worker thread in `spawn()`, never from the
+/// main thread.
+fn send_to_engine(state: &mut SensorState, value: &serde_json::Value, context: &str) -> Option<serde_json::Value> {
+    if state.client.is_none() {
+        state.client = EngineClient::connect().ok();
     }
-    let Some(c) = client.as_mut() else {
-        return;
-    };
+    let c = state.client.as_mut()?;
+    match c.send(value) {
+        Ok(response) => Some(response),
+        Err(e) => {
+            eprintln!("tidepool: app sensor failed to send {context}: {e}");
+            state.client = None; // force a fresh connection attempt next time
+            None
+        }
+    }
+}
 
+/// Sends one focus/idle event and, from a successful ack, learns
+/// `app.identity`'s real engine `target_id` -- the only place this
+/// sensor ever learns one, mirroring `extension/background.js`'s
+/// `tabTargetIds` (populated from its own focus-event acks). Needed for
+/// `sample_resource_usage` below, which can only ever report a resource
+/// sample against a target_id the engine has already resolved.
+fn send_event(state: &mut SensorState, kind: &str, app: &AppIdentity, ts: i64, duration_ms: Option<i64>) {
     let mut event = serde_json::json!({
         "type": "event",
         "kind": kind,
@@ -251,9 +281,108 @@ fn send_event(client: &mut Option<EngineClient>, kind: &str, app: &AppIdentity, 
         event["duration_ms"] = serde_json::json!(d);
     }
 
-    if let Err(e) = c.send(&event) {
-        eprintln!("tidepool: app sensor failed to send {kind} event: {e}");
-        *client = None; // force a fresh connection attempt next time
+    if let Some(response) = send_to_engine(state, &event, &format!("{kind} event")) {
+        if let Some(target_id) = response.get("target_id").and_then(|v| v.as_str()) {
+            state.bundle_id_to_target_id.insert(app.identity.clone(), target_id.to_string());
+        }
+    }
+}
+
+/// SPEC.md §8.1: reports one app's current memory/CPU to the engine.
+/// `target_id` must already be known (see `send_event` above) -- a
+/// resource sample can only ever describe a target the engine has
+/// already created from a real focus event, same rule
+/// `resource_cost.py`'s `handle_resource_sample` enforces on the
+/// receiving end.
+fn send_resource_sample(
+    state: &mut SensorState,
+    target_id: &str,
+    ts: i64,
+    memory_bytes: Option<u64>,
+    cpu_percent: Option<f64>,
+) {
+    let mut sample = serde_json::json!({
+        "type": "resource_sample",
+        "target_id": target_id,
+        "ts": ts,
+    });
+    if let Some(m) = memory_bytes {
+        sample["memory_bytes"] = serde_json::json!(m);
+    }
+    if let Some(cpu) = cpu_percent {
+        sample["cpu_percent"] = serde_json::json!(cpu);
+    }
+    send_to_engine(state, &sample, "resource_sample");
+}
+
+/// The live pid of the (first, if somehow more than one) running
+/// instance of `bundle_id`, or None if it isn't running at all right
+/// now -- an app this sensor has a target_id for but that's since quit
+/// has nothing to sample.
+fn live_pid_for_bundle_id(bundle_id: &str) -> Option<i32> {
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
+    running.iter().next().map(|app| app.processIdentifier())
+}
+
+/// Per-bundle-id bookkeeping for turning `proc_pid_rusage`'s cumulative
+/// CPU-time counters into a CPU% *rate* -- see `sample_resource_usage`.
+struct ResourceTracking {
+    pid: i32,
+    cpu_time_ns: u64,
+    sampled_at: i64,
+}
+
+/// SPEC.md §8.1: periodic per-app resource sampling, triggered by
+/// `SensorMsg::SampleTick`. Only ever samples apps this sensor already
+/// has a real engine `target_id` for (`state.bundle_id_to_target_id`,
+/// learned from a prior focus-event ack) -- an app never focused this
+/// session, or one the engine hasn't acked yet, has nothing to attach a
+/// sample to. Memory (`ri_resident_size`) is instantaneous; CPU%
+/// requires two samples, since `ri_user_time`/`ri_system_time` are
+/// cumulative nanosecond counters since process start, not a rate --
+/// one reading alone says nothing about *recent* usage. A pid mismatch
+/// against the last tracked sample (the app quit and relaunched since)
+/// resets the baseline instead of computing a nonsensical delta across
+/// two unrelated processes' histories; the first sample for a given pid
+/// therefore always reports memory only, with a real CPU% following on
+/// the next tick.
+///
+/// Deliberately not clamped to 100%: a multi-threaded process can
+/// legitimately use more than one CPU core at once (Activity Monitor
+/// shows exactly this, e.g. "150%"), and clamping would misrepresent a
+/// genuinely CPU-heavy app as merely fully-loaded on one core.
+fn sample_resource_usage(state: &mut SensorState, ts: i64) {
+    let bundle_ids: Vec<String> = state.bundle_id_to_target_id.keys().cloned().collect();
+    for bundle_id in bundle_ids {
+        let Some(pid) = live_pid_for_bundle_id(&bundle_id) else {
+            continue;
+        };
+        let Ok(usage) = pidrusage::<RUsageInfoV4>(pid) else {
+            continue;
+        };
+
+        let memory_bytes = usage.ri_resident_size;
+        let cpu_time_ns = usage.ri_user_time + usage.ri_system_time;
+
+        let cpu_percent = match state.resource_tracking.get(&bundle_id) {
+            Some(prev) if prev.pid == pid && ts > prev.sampled_at => {
+                let elapsed_ns = (ts - prev.sampled_at) as f64 * 1_000_000.0;
+                let cpu_delta_ns = cpu_time_ns.saturating_sub(prev.cpu_time_ns) as f64;
+                Some((cpu_delta_ns / elapsed_ns * 100.0).max(0.0))
+            }
+            _ => None,
+        };
+
+        state.resource_tracking.insert(bundle_id.clone(), ResourceTracking { pid, cpu_time_ns, sampled_at: ts });
+
+        // Cloned out rather than borrowed: the immediately following
+        // call needs `&mut state` itself (to reconnect/send), which
+        // would conflict with a borrow of one of its own fields held
+        // across the call.
+        let Some(target_id) = state.bundle_id_to_target_id.get(&bundle_id).cloned() else {
+            continue;
+        };
+        send_resource_sample(state, &target_id, ts, Some(memory_bytes), cpu_percent);
     }
 }
 
@@ -271,6 +400,9 @@ enum SensorMsg {
     // two different OS subsystems.
     EnterLockedOrSuspended { ts: i64 },
     ExitLockedOrSuspended { ts: i64 },
+    // SPEC.md §8.1, fired on its own independent timer
+    // (RESOURCE_SAMPLE_INTERVAL_MS) -- see `sample_resource_usage`.
+    SampleTick { ts: i64 },
 }
 
 /// All mutable sensor state, confined to the worker thread spawned in
@@ -291,6 +423,9 @@ struct SensorState {
     // notification clears this. Same split, same reasoning, as the
     // Windows sensor's `locked_or_suspended` field.
     locked_or_suspended: bool,
+    // SPEC.md §8.1 bookkeeping -- see `send_event`/`sample_resource_usage`.
+    bundle_id_to_target_id: HashMap<String, String>,
+    resource_tracking: HashMap<String, ResourceTracking>,
 }
 
 /// Flushes the previous app's dwell time (if it clears the noise floor)
@@ -303,7 +438,7 @@ fn flush_and_switch(state: &mut SensorState, new_app: Option<AppIdentity>, now: 
     if let (Some(old_app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
         let duration = now - started;
         if duration >= MIN_FOCUS_DURATION_MS {
-            send_event(&mut state.client, "focus", &old_app, started, Some(duration));
+            send_event(state, "focus", &old_app, started, Some(duration));
         }
     }
     state.current_app = new_app;
@@ -322,9 +457,9 @@ fn flush_to_idle(state: &mut SensorState, boundary_ts: i64) {
     if let (Some(app), Some(started)) = (state.current_app.clone(), state.focus_started_at) {
         let duration = boundary_ts - started;
         if duration >= MIN_FOCUS_DURATION_MS {
-            send_event(&mut state.client, "focus", &app, started, Some(duration));
+            send_event(state, "focus", &app, started, Some(duration));
         }
-        send_event(&mut state.client, "idle", &app, boundary_ts, None);
+        send_event(state, "idle", &app, boundary_ts, None);
     }
     state.idle = true;
     state.focus_started_at = None;
@@ -376,6 +511,8 @@ fn run_worker(rx: mpsc::Receiver<SensorMsg>, initial_app: Option<AppIdentity>) {
         focus_started_at: Some(now_ms()),
         idle: false,
         locked_or_suspended: false,
+        bundle_id_to_target_id: HashMap::new(),
+        resource_tracking: HashMap::new(),
     };
 
     for msg in rx {
@@ -422,6 +559,7 @@ fn run_worker(rx: mpsc::Receiver<SensorMsg>, initial_app: Option<AppIdentity>) {
             }
             SensorMsg::EnterLockedOrSuspended { ts } => enter_locked_or_suspended(&mut state, ts),
             SensorMsg::ExitLockedOrSuspended { ts } => exit_locked_or_suspended(&mut state, ts),
+            SensorMsg::SampleTick { ts } => sample_resource_usage(&mut state, ts),
         }
     }
 }
@@ -449,6 +587,14 @@ pub fn spawn() {
         std::thread::sleep(std::time::Duration::from_millis(IDLE_POLL_INTERVAL_MS));
         let idle_ms = idle_duration_ms();
         let _ = idle_tx.send(SensorMsg::IdleTick { idle_ms, ts: now_ms() });
+    });
+
+    // SPEC.md §8.1, its own independent cadence -- see
+    // RESOURCE_SAMPLE_INTERVAL_MS/sample_resource_usage.
+    let sample_tx = tx.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(RESOURCE_SAMPLE_INTERVAL_MS));
+        let _ = sample_tx.send(SensorMsg::SampleTick { ts: now_ms() });
     });
 
     // Registered on the main queue so the notification handler runs on
