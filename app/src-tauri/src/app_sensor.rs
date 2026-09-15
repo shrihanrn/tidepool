@@ -1406,4 +1406,39 @@ mod reorder_taskbar_manual_verification {
         reorder_taskbar(&swapped_order).expect("swap failed");
         reorder_taskbar(&original_order).expect("restore failed");
     }
+
+    // A repeated call with an already-satisfied order must be a fast,
+    // zero-drag no-op -- the engine can plausibly call this on every
+    // `request_organize`, most of which change nothing, and a version
+    // that re-drags icons that are already correctly ordered would be
+    // both needlessly disruptive (hijacking the mouse for no reason) and
+    // a sign the "already in order" check isn't actually working.
+    // Doesn't touch the real taskbar at all if the check is correct, but
+    // still `#[ignore]`d since it reads real live state.
+    #[test]
+    #[ignore]
+    fn already_correct_order_is_a_fast_no_op() {
+        let a = "aumid:AD2F1837.myHP_v10z8vjag6ke6!App".to_string();
+        let b = "aumid:Microsoft.WindowsStore_8wekyb3d8bbwe!App".to_string();
+
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().expect("CoInitializeEx failed");
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.expect("CoCreateInstance failed");
+        let before = enumerate_taskbar_buttons(&automation).expect("enumerate failed");
+        let index_of = |id: &str| before.iter().position(|btn| btn.app_id.as_str() == id);
+        let a_id = a.strip_prefix("aumid:").unwrap();
+        let b_id = b.strip_prefix("aumid:").unwrap();
+        let (a_idx, b_idx) = (index_of(a_id).expect("app 'a' not pinned"), index_of(b_id).expect("app 'b' not pinned"));
+        let already_correct_order =
+            if a_idx < b_idx { vec![a.clone(), b.clone()] } else { vec![b.clone(), a.clone()] };
+
+        let started = std::time::Instant::now();
+        reorder_taskbar(&already_correct_order).expect("no-op reorder failed");
+        let elapsed = started.elapsed();
+
+        // A single real drag alone takes >1s given DRAG_SETTLE_MS/DRAG_STEPS
+        // above; a true no-op should return in well under that, bounded
+        // only by one UI Automation enumeration.
+        assert!(elapsed.as_millis() < 500, "expected a fast no-op, took {elapsed:?} -- did it drag anyway?");
+    }
 }
