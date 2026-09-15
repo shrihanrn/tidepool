@@ -161,9 +161,13 @@ ledger, and SPEC.md §6.3's dedicated design pass.
    Notepad (it's actually Store-packaged on current Windows) and a
    pid-reuse race in the test's own verification logic, not in the
    execution mechanism itself.
-3. Windows app-relaunch-by-identity — spawning a Windows app given its
-   exe path, for session restore (§10) once `sessions.py`'s restore
-   plan is consumed by anything.
+3. **Windows app-relaunch-by-identity — done, verified live.** See
+   "Windows app-relaunch-by-identity (SPEC.md §10)" below: plain exe
+   paths launch via `Command::spawn`, `"aumid:..."` packaged-app
+   identities go through `IApplicationActivationManager` instead (no
+   direct `CreateProcess` equivalent exists for those). Still waiting on
+   `sessions.py`'s restore plan being consumed by anything — no live
+   caller wired in, same status as items 1-2 above.
 4. **New: real per-app resource sampling (§8.1)** — the engine side of
    this is done now (`resource_cost.py`, `docs/MIGRATION-python-engine.md`-
    style message contract) and waiting on real numbers. Periodically
@@ -2035,6 +2039,49 @@ deliberately excludes `pid` from equality — `pid` is bookkeeping for
 resource sampling, not part of what makes an app a *different* app for
 flush-on-switch purposes, and including it would have made a bare pid
 change (same identity, same title) spuriously register as a switch.
+
+## Windows app-relaunch-by-identity (SPEC.md §10) — done, verified live
+
+`app_sensor.rs`'s `relaunch_app_by_identity(identity: &str)` is the
+Windows execution side of session restore's `session_restore_plan.apps`
+(`sessions.py`'s `build_session_restore_plan`) — same "no translation
+needed, the plan's identity is this file's own `AppIdentity.identity`
+convention" relationship macOS's `relaunch_app_by_bundle_id` has to its
+own plan entries. Not wired to a live caller yet, same status as every
+other Actions-section function in this file — `session_restore_plan`
+itself has nothing consuming it on either platform today.
+
+**Two genuinely different launch mechanisms behind one identity space,
+unlike macOS's single `openApplicationAtURL` call for both cases.** A
+plain exe-path identity launches directly via
+`std::process::Command::spawn` — running the exe *is* launching the app,
+no different from a user double-clicking it. A `"aumid:..."` identity
+(packaged/UWP apps) goes through
+`IApplicationActivationManager::ActivateApplication` instead — the
+documented, supported way to launch a package by AppUserModelID; there's
+no reliable direct `CreateProcess` equivalent for these, since
+activation involves the package manifest, not just running a binary.
+Reused this file's own `AppIdentity` convention as the dispatch key
+(`"aumid:"` prefix present or not) rather than inventing a new one.
+
+**Verified live, both paths** (`cargo test --lib
+relaunch_app_by_identity_manual_verification -- --ignored --nocapture`,
+`#[ignore]`d — launches real processes): relaunching
+`"aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"` produced a real
+Calculator window within the poll window, confirmed via the same
+`EnumWindows`-based identity match `request_graceful_quit` uses (and
+cleaned up by calling `request_graceful_quit` on it directly — a real
+integration check that the two mechanisms agree on Calculator's
+identity, not just that each works in isolation); relaunching
+`"C:\Windows\System32\charmap.exe"` (Character Map, a genuine ordinary
+Win32 binary — unlike Notepad/Calculator on this machine, which both
+turned out to be Store-packaged, see "Allowlisted graceful quit" below)
+produced a real window the same way. Both attempts succeeded on the
+first try, with no live bugs surfacing this time (contrast with
+graceful-quit's two live-caught bugs) — a genuinely clean spike, still
+reported plainly rather than assumed. Clean build and
+`cargo clippy -- -W clippy::all`; no leftover processes after either
+test.
 
 ## Allowlisted graceful quit (SPEC.md §9.1) — done, verified live twice
 

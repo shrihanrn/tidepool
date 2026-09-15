@@ -75,6 +75,12 @@ windows = { version = "0.61", features = [
     # binary structure not safe to reverse-engineer blind (see app_sensor.rs).
     "Win32_System_Com",
     "Win32_System_Variant",
+    # App relaunch-by-identity (SPEC.md §10, session restore):
+    # IApplicationActivationManager, the documented, supported way to
+    # launch a packaged (UWP/MSIX) app by AppUserModelID -- there's no
+    # reliable direct CreateProcess-equivalent for these the way there is
+    # for a plain exe.
+    "Win32_UI_Shell",
 ] }
 
 # macOS application focus/idle sensor (SPEC.md §9.1). objc2 + block2 are

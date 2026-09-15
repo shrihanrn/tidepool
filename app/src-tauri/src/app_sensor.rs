@@ -37,7 +37,9 @@ use windows::Win32::Foundation::{
     CloseHandle, FILETIME, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -65,7 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
     WTS_SESSION_UNLOCK, WINEVENT_OUTOFCONTEXT,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, AO_NONE};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
 // Must match tidepool_engine.bridge.HOST/PORT exactly -- same duplication
 // native_host.rs already carries, for the same reason (no shared config
@@ -1484,6 +1487,129 @@ pub fn request_graceful_quit(identity: &str) -> Result<usize, String> {
         }
     }
     Ok(requested)
+}
+
+// ----------------------------------------------------------------------------
+// App relaunch-by-identity (SPEC.md §10, session restore).
+// ----------------------------------------------------------------------------
+
+/// Launches (or, for a packaged app, activates if already running --
+/// `ActivateApplication`'s own semantics, same "activates rather than
+/// double-launches" behavior `NSWorkspace.openApplicationAtURL` has on
+/// macOS) the application identified by `identity`. Used for §10 session
+/// restore -- `session_restore_plan.apps` entries carry `app_bundle_id`
+/// directly (see `engine/tidepool_engine/sessions.py`'s
+/// `build_session_restore_plan`), which is exactly this sensor's own
+/// `AppIdentity.identity` convention for `app`-kind targets, so no
+/// translation is needed between what the engine stored and what this
+/// function takes.
+///
+/// Fire-and-forget, same as `request_graceful_quit`/macOS's
+/// `relaunch_app_by_bundle_id`: returns once the launch/activation
+/// request has been made, not once the app has actually finished
+/// starting.
+///
+/// Two genuinely different mechanisms behind one identity space, unlike
+/// macOS (where `openApplicationAtURL` handles both a plain app and a
+/// sandboxed one uniformly):
+/// - `"aumid:..."` identities (packaged/UWP apps) go through
+///   `IApplicationActivationManager::ActivateApplication` -- the
+///   documented, supported way to launch a packaged app by
+///   AppUserModelID. There is no reliable direct
+///   `CreateProcess`-equivalent for these: a UWP package's actual
+///   executable isn't meant to be launched directly the way a plain
+///   Win32 exe is (activation involves the package's manifest, not just
+///   running a binary).
+/// - A plain exe-path identity is launched directly via
+///   `std::process::Command::spawn` -- there's no packaged-app-style
+///   "activation" concept for an ordinary Win32 binary; running the exe
+///   *is* launching the app.
+#[allow(dead_code)] // no caller yet -- see the "Actions" section doc comment above
+pub fn relaunch_app_by_identity(identity: &str) -> Result<(), String> {
+    if let Some(aumid) = identity.strip_prefix("aumid:") {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .map_err(|e| format!("CoInitializeEx failed: {e}"))?;
+        let manager: IApplicationActivationManager =
+            unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
+                .map_err(|e| format!("could not create the application activation manager: {e}"))?;
+        unsafe { manager.ActivateApplication(&HSTRING::from(aumid), &HSTRING::new(), AO_NONE) }
+            .map_err(|e| format!("could not activate {aumid}: {e}"))?;
+        Ok(())
+    } else {
+        std::process::Command::new(identity)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not launch {identity}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod relaunch_app_by_identity_manual_verification {
+    use super::*;
+
+    // Not run by `cargo test` normally (`#[ignore]`) -- launches a real
+    // process. Run explicitly with:
+    //   cargo test --lib relaunch_app_by_identity_manual_verification -- --ignored --nocapture
+    //
+    // Exercises the `"aumid:..."` path (IApplicationActivationManager)
+    // and reuses task #2's `request_graceful_quit` for cleanup -- a real
+    // integration check that the two mechanisms agree on what identity
+    // Calculator resolves to, not just that each works in isolation.
+    #[test]
+    #[ignore]
+    fn relaunches_calculator_by_aumid() {
+        let identity = "aumid:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        relaunch_app_by_identity(identity).expect("relaunch failed");
+
+        let mut found = false;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let mut search = QuitWindowSearch { target_identity: identity.to_string(), matched_hwnds: Vec::new() };
+            unsafe {
+                let _ = EnumWindows(Some(enum_windows_for_quit_proc), LPARAM(&mut search as *mut _ as isize));
+            }
+            if !search.matched_hwnds.is_empty() {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no Calculator window appeared within 5s of relaunch_app_by_identity");
+        println!("Calculator window found after relaunch");
+
+        // Clean up via the already-verified graceful-quit path.
+        let _ = request_graceful_quit(identity);
+    }
+
+    // Exercises the plain-exe-path branch (`std::process::Command::spawn`)
+    // -- Character Map is a genuine, ordinary Win32 binary on every real
+    // Windows install (unlike Notepad/Calculator on this machine, which
+    // both turned out to be Store-packaged), harmless and trivial to
+    // close, not on PLACEHOLDER_QUIT_ALLOWLIST so cleanup here uses
+    // `taskkill` directly rather than `request_graceful_quit`.
+    #[test]
+    #[ignore]
+    fn relaunches_an_ordinary_exe_by_path() {
+        let identity = "C:\\Windows\\System32\\charmap.exe";
+        relaunch_app_by_identity(identity).expect("relaunch failed");
+
+        let mut found = false;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let mut search = QuitWindowSearch { target_identity: identity.to_string(), matched_hwnds: Vec::new() };
+            unsafe {
+                let _ = EnumWindows(Some(enum_windows_for_quit_proc), LPARAM(&mut search as *mut _ as isize));
+            }
+            if !search.matched_hwnds.is_empty() {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no Character Map window appeared within 5s of relaunch_app_by_identity");
+        println!("Character Map window found after relaunch");
+
+        let _ = std::process::Command::new("taskkill").args(["/F", "/IM", "charmap.exe"]).status();
+    }
 }
 
 #[cfg(test)]
