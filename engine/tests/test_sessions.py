@@ -9,6 +9,7 @@ from tidepool_engine.db import TargetInput, migrate, upsert_target
 from tidepool_engine.sessions import (
     SESSION_GAP_MS,
     build_session_restore_plan,
+    get_session_window,
     list_sessions,
     poll_session_commands,
     queue_session_command,
@@ -304,4 +305,32 @@ def test_record_session_window_through_handle_message(conn):
     assert list_sessions(conn, "test-profile")[0]["window_id"] == "42"
 
     missing = bridge.handle_message(conn, "test-profile", {"type": "record_session_window", "session_id": session_id})
+    assert missing["type"] == "error"
+
+
+def test_get_session_window_direct(conn):
+    a = _target(conn, "hash-a")
+    session_id = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+
+    assert get_session_window(conn, "test-profile", session_id) is None
+    record_session_window(conn, "test-profile", session_id, "chrome-window-7")
+    assert get_session_window(conn, "test-profile", session_id) == "chrome-window-7"
+
+
+def test_request_session_window_through_handle_message(conn):
+    a = _target(conn, "hash-a")
+    session_id = record_session_activity(conn, "test-profile", a, ts=1000, duration_ms=1000)
+
+    no_window_yet = bridge.handle_message(
+        conn, "test-profile", {"type": "request_session_window", "session_id": session_id}
+    )
+    assert no_window_yet == {"type": "session_window", "session_id": session_id, "window_id": None}
+
+    record_session_window(conn, "test-profile", session_id, "chrome-window-7")
+    with_window = bridge.handle_message(
+        conn, "test-profile", {"type": "request_session_window", "session_id": session_id}
+    )
+    assert with_window == {"type": "session_window", "session_id": session_id, "window_id": "chrome-window-7"}
+
+    missing = bridge.handle_message(conn, "test-profile", {"type": "request_session_window"})
     assert missing["type"] == "error"

@@ -295,6 +295,13 @@ def handle_message(conn: sqlite3.Connection, profile_id: str, message: dict[str,
     if msg_type == "poll_session_commands":
         return {"type": "session_commands", "commands": sessions.poll_session_commands(conn, profile_id)}
 
+    if msg_type == "request_session_window":
+        session_id = message.get("session_id")
+        if not session_id:
+            return {"type": "error", "message": "request_session_window needs session_id"}
+        window_id = sessions.get_session_window(conn, profile_id, session_id)
+        return {"type": "session_window", "session_id": session_id, "window_id": window_id}
+
     if msg_type == "record_session_window":
         session_id = message.get("session_id")
         window_id = message.get("window_id")

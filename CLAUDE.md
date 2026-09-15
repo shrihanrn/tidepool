@@ -3105,21 +3105,25 @@ above — not literal native dock fusion.
   "OS-agnostic, not inherently his" (assigned to him only because his
   machine can test it, not because it's structurally his alone); flagged
   here explicitly rather than silently crossing a lane boundary.
-  **Known, stated gap**: closing a session's window on `delete` relies on
-  an in-memory `sessionWindowIds` map local to this extension instance —
-  if the service worker restarted since that session was last restored
-  *by this extension*, delete is skipped with a `console.warn` rather
-  than guessed at (the engine's own persisted `window_id` exists
-  precisely to cover this, but re-fetching it via
-  `request_session_restore` would collide with the exact same response
-  type that already triggers a fresh restore — solving that collision
-  needs a second, distinct response shape, not built here). `node
-  --check` clean; **no real Chrome load** — same blocker already on
-  record for this machine (Chrome 153.x's `--load-extension` doesn't
-  work at all here, manual click still required, see "Extension-side
-  execution" above) — so this is unverified against real Chrome tab/
-  window behavior, same honest caveat as everything else in that
-  section.
+  **The cold-restart delete gap is now closed**: a new
+  `request_session_window` bridge message (deliberately a distinct
+  response type from `session_restore_plan`, so a lookup can never be
+  mistaken for a request to open tabs) lets `executeSessionDelete` fall
+  back to the engine's persisted `window_id` when `sessionWindowIds`
+  doesn't have it locally, instead of giving up with a warning. `node
+  --check` clean, 2 new engine tests (290 total). **Correction to this
+  entry's first draft**: it claimed "no real Chrome load, same blocker
+  as Mukil's machine" — wrong, conflated the two. This machine is
+  Shrihan's own, which already has the extension loaded and a real
+  native-messaging host registered (confirmed:
+  `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/
+  com.tidepool.bridge.json` present, pointing at this repo's
+  `tidepool-native-host` binary) — the Chrome-153.x `--load-extension`
+  blocker belongs to Mukil's machine specifically (see the real
+  embeddings verification entry above). So a real live test here is
+  genuinely possible, just not attempted without asking first, since it
+  means writing into Shrihan's actual production database and could pop
+  a real Chrome window.
 - **UI (`app/src/`, first real panel — SPEC.md §6.3's own dedicated
   design pass has not happened yet, this is a functional first pass
   scoped to just this feature, not that pass)** — replaced the default
@@ -3131,14 +3135,16 @@ above — not literal native dock fusion.
 
 **Not done / real gaps, stated plainly:**
 
-- **No live end-to-end run.** Nothing here was exercised against a real
-  running engine + real Chrome + a real launched Tauri window together —
-  this machine already has a real, long-running engine process attached
-  to Shrihan's actual daily-use database (up since before this session,
-  real browsing history in it), and queuing a real `session_command`
-  against it would risk a real Chrome window popping open/closed
-  unexpectedly against his real data — deliberately not done without
-  asking first. Verification here is: 288 passing engine tests (8 new,
+- **No live end-to-end run yet — but unlike this entry's first draft
+  claimed, this is not blocked.** Nothing here has been exercised
+  against a real running engine + real Chrome + a real launched Tauri
+  window together, but this machine (Shrihan's own) already has the
+  extension loaded and the native messaging host registered (see
+  above), same as the real embeddings verification. Not attempted yet
+  purely because it means writing into Shrihan's actual production
+  database and could pop a real Chrome window open/closed against his
+  real data — deliberately gated on asking first, not on any technical
+  blocker. Verification so far: 290 passing engine tests (10 new,
   isolated in-memory DBs, not the real database), a clean `cargo build`,
   and a clean `node --check` — real confidence in each piece in
   isolation, not a substitute for a real run.

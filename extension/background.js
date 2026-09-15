@@ -112,6 +112,21 @@ function connect() {
       executeSessionRestore(message).catch((e) => console.warn("tidepool: session restore failed:", e));
       return;
     }
+    if (message && message.type === "session_window") {
+      // The delayed half of executeSessionDelete's fallback lookup --
+      // see request_session_window above.
+      if (message.window_id != null) {
+        closeSessionWindow(message.session_id, Number(message.window_id)).catch((e) =>
+          console.warn("tidepool: closing session window failed:", e)
+        );
+      } else {
+        console.warn(
+          `tidepool: delete requested for session ${message.session_id}, but no window has ever been ` +
+            "recorded for it (never restored, or restored before this feature existed) -- nothing to close."
+        );
+      }
+      return;
+    }
     if (message && message.type === "session_commands") {
       for (const command of message.commands || []) {
         if (command.action === "restore") {
@@ -367,36 +382,36 @@ async function executeSessionRestore(plan) {
   }
 }
 
-// Mirrors sessionWindowIds's role for delete: the engine's own
-// sessions.window_id column is the durable record (survives an
-// extension service-worker restart), but this extension only ever
-// learns it back out via a fresh session_restore_plan response --
-// requesting one here would collide with the exact same response type
-// executeSessionRestore above reacts to, re-opening tabs the user is
-// trying to close. So delete relies on this in-memory map instead,
-// populated the moment this extension instance itself did the restore.
-// A stated, known gap, same shape as every other "nothing tracks this
-// across a cold restart yet" limitation already in this file: if the
-// extension's service worker was restarted since the session was last
-// restored here, a delete command for it is skipped with a warning
-// rather than guessed at.
+// In-memory fast path for delete: covers the common case (the same
+// extension instance that restored a session is still running when the
+// user deletes it) without a network round trip. The engine's own
+// sessions.window_id column is the durable fallback for when this map
+// has been lost to a service-worker restart -- see
+// request_session_window below, which is a deliberately distinct
+// response type from session_restore_plan so looking up a window to
+// close it can never be mistaken for a request to open one.
 const sessionWindowIds = new Map();
 
-async function executeSessionDelete(sessionId) {
-  const windowId = sessionWindowIds.get(sessionId);
-  if (windowId == null) {
-    console.warn(
-      `tidepool: delete requested for session ${sessionId}, but this extension instance never restored it ` +
-        "(or the service worker restarted since) -- no known window to close."
-    );
-    return;
-  }
+async function closeSessionWindow(sessionId, windowId) {
   try {
     await chrome.windows.remove(windowId);
   } catch (e) {
     // Already closed by hand -- nothing left to do.
   }
   sessionWindowIds.delete(sessionId);
+}
+
+async function executeSessionDelete(sessionId) {
+  const windowId = sessionWindowIds.get(sessionId);
+  if (windowId != null) {
+    await closeSessionWindow(sessionId, windowId);
+    return;
+  }
+  // Not known locally (service worker restarted since this session was
+  // last restored here) -- ask the engine for its persisted window_id.
+  // The response arrives asynchronously as a "session_window" message,
+  // handled in connect()'s listener below.
+  send({ type: "request_session_window", session_id: sessionId });
 }
 
 // SPEC.md §5.1 Tier 2 v1 scope: real embeddings-based content analysis.

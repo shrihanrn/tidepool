@@ -193,6 +193,23 @@ def poll_session_commands(conn: sqlite3.Connection, profile_id: str) -> list[dic
     ]
 
 
+def get_session_window(conn: sqlite3.Connection, profile_id: str, session_id: str) -> Optional[str]:
+    """A lookup deliberately kept separate from `build_session_restore_plan`,
+    even though that function already returns the same `window_id` field.
+    A client asking "what window is this session in, so I can close it"
+    (the `delete` half of a session command, once a local/in-memory map
+    has been lost to a service-worker restart) must never come back as a
+    `session_restore_plan` response -- that's the one message shape
+    `extension/background.js` treats as "please open this session's
+    tabs," which would re-open a session the user is actively trying to
+    close. A distinct response type keeps the two intents from colliding.
+    """
+    row = conn.execute(
+        "SELECT window_id FROM sessions WHERE id = ? AND profile_id = ?", (session_id, profile_id)
+    ).fetchone()
+    return row[0] if row else None
+
+
 def record_session_window(conn: sqlite3.Connection, profile_id: str, session_id: str, window_id: str) -> None:
     """Called from extension/background.js right after it opens a
     session's tabs into a new Chrome window, so a later `delete` command
