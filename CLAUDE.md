@@ -3120,10 +3120,8 @@ above — not literal native dock fusion.
   com.tidepool.bridge.json` present, pointing at this repo's
   `tidepool-native-host` binary) — the Chrome-153.x `--load-extension`
   blocker belongs to Mukil's machine specifically (see the real
-  embeddings verification entry above). So a real live test here is
-  genuinely possible, just not attempted without asking first, since it
-  means writing into Shrihan's actual production database and could pop
-  a real Chrome window.
+  embeddings verification entry above). Now actually run live — see the
+  end-to-end verification entry below.
 - **UI (`app/src/`, first real panel — SPEC.md §6.3's own dedicated
   design pass has not happened yet, this is a functional first pass
   scoped to just this feature, not that pass)** — replaced the default
@@ -3133,21 +3131,27 @@ above — not literal native dock fusion.
   relaunch/quit. Light/dark aware, matching the template's existing
   `prefers-color-scheme` handling.
 
-**Not done / real gaps, stated plainly:**
-
-- **No live end-to-end run yet — but unlike this entry's first draft
-  claimed, this is not blocked.** Nothing here has been exercised
-  against a real running engine + real Chrome + a real launched Tauri
-  window together, but this machine (Shrihan's own) already has the
-  extension loaded and the native messaging host registered (see
-  above), same as the real embeddings verification. Not attempted yet
-  purely because it means writing into Shrihan's actual production
-  database and could pop a real Chrome window open/closed against his
-  real data — deliberately gated on asking first, not on any technical
-  blocker. Verification so far: 290 passing engine tests (10 new,
-  isolated in-memory DBs, not the real database), a clean `cargo build`,
-  and a clean `node --check` — real confidence in each piece in
-  isolation, not a substitute for a real run.
+**Now verified live end-to-end, against Shrihan's real running engine
+and real Chrome — asked first, per the gap above, then run with his
+explicit go-ahead.** The engine's long-running process (up since before
+this session) was restarted to pick up this feature's code — self-
+healing, same as the embeddings verification: the already-running
+native host and the already-loaded extension reconnected automatically,
+no manual re-registration needed. Sequence, driven by a throwaway script
+talking directly to the real bridge-2 socket (not committed to the
+repo): sent one synthetic focus event (`example.com/tidepool-live-test`,
+clearly labeled, harmless) → found the resulting session via
+`request_sessions` → `queue_session_command` with `action: "restore"` →
+polled `request_session_window` and watched a real `window_id`
+(`519012054`) appear within one `chrome.alarms` cycle → **Shrihan
+confirmed a real new Chrome window actually opened** with the test tab →
+`queue_session_command` with `action: "delete"` → **Shrihan confirmed
+the window actually closed** on the next poll. Every hop worked on the
+first real attempt: the command queue, the alarm-driven poll, opening a
+dedicated cluster window, recording its id back to the engine, and
+tearing it down again. This is real confidence the feature works, not
+just that its pieces pass in isolation — the one thing 290 passing tests
+alone couldn't have shown.
 - **App quitting still only works against the placeholder allowlist**
   (`PLACEHOLDER_QUIT_ALLOWLIST` in each sensor file) — an app not on it
   fails gracefully (shows up in `delete_session_cluster`'s
