@@ -143,6 +143,27 @@ ledger, and SPEC.md §6.3's dedicated design pass.
 
 **Saarang (Windows), after current calibration work — Rust/Win32,
 `app_sensor.rs`/`lib.rs`, no extension dependency:**
+
+**Updated 2026-09-16, from Shrihan's own machine — pull `main` to get
+this.** Recap of what's actually still open on this track, so you don't
+have to read the whole numbered list to find it:
+- Taskbar reordering doesn't yet match a plain Win32 exe-path identity
+  to a real taskbar button (UWP/`aumid:` only today), and nothing calls
+  it yet either — needs a real trigger, most likely once the Now panel's
+  organize action exists (item 1).
+- Resource sampling never fires for an app that's been continuously
+  focused the whole time (item 4) — real gap, but it's engine-track's to
+  fix, not yours; flagged here so you know it's not forgotten, not
+  asking you to build it.
+- Windows code signing, deliberately still deferred (item 6).
+- **New since your last pull**: `relaunch_app_by_identity` and
+  `request_graceful_quit` both got real live callers (items 2-3) from a
+  new feature — session-restore clusters — built and tested on macOS
+  only. Worth a real check on your machine that `restore_session_cluster`/
+  `delete_session_cluster` (Tauri commands in `lib.rs`) actually work
+  against real Windows apps; nothing about them has been run outside
+  macOS yet.
+
 1. **Taskbar reordering execution (§9.1) — done, verified live, with a
    stated identity-coverage gap.** See "Taskbar reordering (SPEC.md
    §9.1)" below for the full writeup: built on UI Automation +
@@ -151,8 +172,10 @@ ledger, and SPEC.md §6.3's dedicated design pass.
    abandoned, see below) with per-drag verify-and-retry; only
    `"aumid:..."` (UWP) identities can be matched against a real taskbar
    button today, an ordinary Win32 app's exe-path identity cannot yet.
-   Not wired to a live caller — same "built and manually verified
-   against synthetic/hardcoded input" status `reorder_dock` started at.
+   Still not wired to a live caller — unlike items 2-3 below, nothing in
+   the session-restore-clusters feature needed dock/taskbar ordering, so
+   this one's status is unchanged: built and manually verified against
+   synthetic/hardcoded input only, same place `reorder_dock` started at.
 2. **Allowlisted graceful-quit execution (§9.1) — done, verified live
    twice.** See "Allowlisted graceful quit (SPEC.md §9.1)" below for the
    full writeup: always `WM_CLOSE`, never `TerminateProcess`, gated by a
@@ -161,66 +184,53 @@ ledger, and SPEC.md §6.3's dedicated design pass.
    and fixed during live testing — a stale exe-path assumption for
    Notepad (it's actually Store-packaged on current Windows) and a
    pid-reuse race in the test's own verification logic, not in the
-   execution mechanism itself.
+   execution mechanism itself. **Correction, now has a real live caller**:
+   the session-restore-clusters feature (see its own dedicated section
+   below) added `lib.rs::graceful_quit`, a thin `#[cfg]` wrapper that
+   calls this function from the new `delete_session_cluster` Tauri
+   command — this item's "no live caller wired in" status (previously
+   shared with items 1 and 3) no longer applies to it specifically.
+   **Not yet verified on real Windows hardware** — that work was built
+   and tested on macOS only; the Windows `#[cfg]` branch compiles
+   logically but has never actually run. Worth a real check next time
+   you're building on Windows: does `delete_session_cluster` actually
+   quit a real allowlisted app via this path.
 3. **Windows app-relaunch-by-identity — done, verified live.** See
    "Windows app-relaunch-by-identity (SPEC.md §10)" below: plain exe
    paths launch via `Command::spawn`, `"aumid:..."` packaged-app
    identities go through `IApplicationActivationManager` instead (no
-   direct `CreateProcess` equivalent exists for those). Still waiting on
-   `sessions.py`'s restore plan being consumed by anything — no live
-   caller wired in, same status as items 1-2 above.
-4. **New: real per-app resource sampling (§8.1)** — the engine side of
-   this is done now (`resource_cost.py`, `docs/MIGRATION-python-engine.md`-
-   style message contract) and waiting on real numbers. Periodically
-   (every few minutes is plenty — `SAMPLE_STALENESS_MS` in
-   `resource_cost.py` gives 15 minutes of slack) query memory + CPU% for
-   whichever app targets `app_sensor.rs` is already tracking (no need to
-   enumerate every process on the system, only ones this sensor already
-   knows about via its own focus/idle tracking) and send one
-   `resource_sample` message per app: `{"type": "resource_sample",
-   "target_id": "...", "ts": ..., "memory_bytes": ..., "cpu_percent":
-   ...}` — either numeric field can be omitted if not available, not
-   both. `target_id` needs the same kind of local pid→target_id map
-   `background.js` already keeps for tabs (`tabTargetIds`, learned from
-   focus-event acks) — `app_sensor.rs` doesn't have an equivalent yet,
-   since it's never needed to reference a target by id after creating
-   it. Starting point for the Win32 side: `GetProcessMemoryInfo`
-   (`PROCESS_MEMORY_COUNTERS.WorkingSetSize`) for memory,
-   `GetProcessTimes` deltas over the sampling interval for CPU% — verify
-   against your own testing, these are a starting point, not a spec.
-   **Do not attempt a battery/energy number** — real per-process energy
-   attribution on Windows goes through niche, undocumented-adjacent ETW
-   power-estimation APIs, a meaningfully bigger and separate task; not
-   in scope here, see CLAUDE.md's Current status entry for §8.1 for why.
-5. **New: hover-detection feasibility spike, for a hover-stats UI idea
-   raised this session (not in SPEC.md).** The idea: hovering over a
-   real Chrome tab or a real taskbar icon shows a popup with that
-   target's stats (§8.1 resource cost, §9's `time_share` — both already
-   built engine-side). The hard part, and the actual reason this is a
-   *spike* and not a build task: there is no API for drawing a popup
-   inside Chrome's own tab strip or the OS taskbar's own rendering — the
-   only viable approach is UI Automation (Windows' accessibility API):
-   detect real mouse position, hit-test it against Chrome's tab-strip
-   UI elements (or the taskbar's button elements) to find out what's
-   under the cursor, then have Tidepool draw its *own* borderless
-   always-on-top window at that exact screen position so it looks like
-   a native tooltip. Investigate and report back before building
-   anything real:
-   - Can UI Automation reliably enumerate Chrome's tab-strip buttons and
-     get each one's screen bounds + enough identifying text (title) to
-     map back to one of this sensor's own known targets?
-   - Can it do the same for taskbar buttons (already easier, since
-     you're not reaching into another app's internal tab model, just
-     top-level windows)?
-   - What's the actual permission/reliability cost — does this need
-     anything beyond what UI Automation already requires by default,
-     and how brittle is it across a real Chrome update?
-   Report findings plainly, including "this doesn't work" as a valid,
-   useful answer — the overlay window itself (once/if this spike says
-   it's viable) is a separate, later task, and is likely the founder's
-   own UI track (Tauri can create additional always-on-top windows
-   cross-platform, no native code needed for the window itself — only
-   the hover-detection part is genuinely native).
+   direct `CreateProcess` equivalent exists for those). **Correction,
+   same as item 2 above**: now has a real live caller
+   (`lib.rs::relaunch_app` → `restore_session_cluster`), added by the
+   session-restore-clusters feature — no longer waiting on
+   `sessions.py`'s restore plan being consumed by anything, that part
+   happened. Same caveat as item 2: **built/tested on macOS only, never
+   run on real Windows hardware** — worth verifying for real.
+4. **Real per-app resource sampling (§8.1) — done, verified live.** See
+   "Real per-app resource sampling (SPEC.md §8.1)" below for the full
+   writeup: a second windowless timer samples memory
+   (`GetProcessMemoryInfo`) and CPU% (`GetProcessTimes` deltas) for the
+   currently-focused app every `RESOURCE_SAMPLE_INTERVAL_MS` (3 min) and
+   sends a real `resource_sample` message. No battery/energy number
+   attempted, per the original scoping. **One real, still-open gap found
+   during this work, and it's not a Windows-sensor problem**: a
+   `target_id` is only ever learned from a *completed* dwell's ack, so
+   an app that stays continuously focused with no switch/idle/lock in
+   between never gets sampled at all, no matter how long it runs — a
+   genuinely common case (e.g. leaving Chrome focused for hours is
+   exactly when memory data matters most). The clean fix is engine-side
+   (something like a lightweight "resolve this target" message that
+   doesn't record activity) — flagged for whoever's on the engine track
+   to pick up, not something to attempt from this file.
+5. **Hover-detection feasibility spike (Windows) — done. Verdict:
+   viable for both Chrome's tab strip and the taskbar.** See
+   "Hover-detection feasibility spike (Windows)" below for the full
+   writeup — UI Automation (`IUIAutomation` via the `windows` crate)
+   reliably enumerated real taskbar buttons and Chrome tab-strip
+   elements with usable bounds/names. **Not done, correctly out of
+   scope for this item**: the overlay window itself — that's separate,
+   later, UI-track work (no native code needed for the window, only the
+   hover-detection this spike covered was genuinely native).
 6. Later, not now: Windows code signing (§14 step 6) — real time budget
    needed, don't start until the above is stable.
 
