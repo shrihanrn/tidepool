@@ -101,6 +101,10 @@ file per profile, sitting on your machine and nowhere else.
 - [`docs/MIGRATION-python-engine.md`](docs/MIGRATION-python-engine.md) —
   the change order moving the engine from Rust to Python, and the
   two-bridge process architecture that came out of it.
+- [`docs/PIVOT-context-sessions.md`](docs/PIVOT-context-sessions.md) —
+  **draft** proposal to evolve Tidepool into intent-driven context
+  sessions (voice/typed commands, side-panel overlay, recall, cloud LLM).
+  Not yet accepted.
 - [`docs/tidepool-cofounder-brief.pdf`](docs/tidepool-cofounder-brief.pdf) —
   the original positioning + reasoning doc.
 - [`docs/NATIVE_MESSAGING.md`](docs/NATIVE_MESSAGING.md) — how to register
