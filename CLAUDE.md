@@ -29,17 +29,19 @@ around. Where the two disagree on implementation details (language,
 process boundaries, transport), the migration doc wins; `SPEC.md`'s
 product/schema/behavior decisions are untouched by it.
 
-**`docs/PIVOT-context-sessions.md` is a DRAFT proposal, not yet
-authoritative.** It proposes moving Tidepool from a passive organizer to
-intent-driven "context sessions" (say what you're doing, and the machine
-sets up around it, with a side-panel overlay, a cloud LLM, and sliding
-retention windows). Several of its proposals would override decisions
-`SPEC.md` marks final (§3 local-only/no server, §4.2 sessions kept
-indefinitely). Until its status line says ACCEPTED, keep following
-`SPEC.md`, and don't build against the pivot without confirming with the
-founder first. Read it before any work on the overlay/UI, session
-lifecycle, storage retention, or anything that would send data off the
-machine.
+**`docs/PIVOT-context-sessions.md` is ACCEPTED (founder, 2026-10-09)
+and is a change order against `SPEC.md`**, the same way the migration doc
+is. Tidepool moves from a passive organizer to intent-driven "context
+sessions" (say what you're doing, and the machine sets up around it, with
+a side-panel overlay, a cloud LLM, and sliding retention windows). Where
+it disagrees with `SPEC.md` (§3 local-only/no server, §4.2 sessions kept
+indefinitely, §14 UI last), the pivot doc wins; its "What this
+supersedes" section lists exactly what changed. Items marked OPEN in it are still
+undecided: ask the founder before building
+anything that depends on one. It has not been reviewed by Saarang or
+Mukil yet, so check lane changes with them. Read it before any work on
+the overlay/UI, session lifecycle, storage retention, or anything that
+sends data off the machine.
 
 `docs/tidepool-cofounder-brief.pdf` is the earlier, narrative-form
 positioning document `SPEC.md` was derived from — useful for the "why"

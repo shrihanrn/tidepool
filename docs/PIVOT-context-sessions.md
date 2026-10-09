@@ -1,12 +1,11 @@
 # PIVOT: Context sessions (proposed change order against SPEC.md)
 
-**Status: DRAFT, proposed by the founder 2026-10-06. Not yet reviewed by
-Saarang or Mukil. Not authoritative until this line is changed to
-ACCEPTED.** Until then, `SPEC.md` and `CLAUDE.md` still govern, and
-nobody should build against this document without confirming with the
-founder.
+**Status: ACCEPTED by the founder, 2026-10-09.** Not yet reviewed by
+Saarang or Mukil. Items marked OPEN in this doc are still
+undecided: do not build anything that depends on them without asking
+the founder first.
 
-Role once accepted: same as `MIGRATION-python-engine.md`. Where this doc
+Role: same as `MIGRATION-python-engine.md`. Where this doc
 and `SPEC.md` disagree on product direction, storage, privacy or UI
 order, this doc wins. Everything not listed under "What this supersedes"
 (schema, Tier 0 rules, tiering, scoring, decay) is untouched.
