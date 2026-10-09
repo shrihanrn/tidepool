@@ -74,11 +74,10 @@ branch has never run on real Windows hardware.
 | Cloud LLM | Allowed, for intent parsing and cluster naming | §3 "local-only, nothing leaves your machine"; §1 and §5.1 Tier 3 "on-device, naming only" |
 | Where clusters live | An overlay, not the Dock/taskbar | Dock/taskbar reordering stays as optional ordering |
 | Overlay form | Thin **side panel**, edge-docked, collapsed by default | n/a |
-| Storage | Sliding retention windows | §4.2 "sessions kept indefinitely" |
+| Storage | Sliding retention windows: 12 months for rollups and sessions, user-adjustable (section 7) | §4.2 "sessions kept indefinitely" |
 | Autonomy | Reversible actions autonomous; closing is snapshot-first | Extends §9.1, does not loosen it |
 
-**OPEN:** target user (students, knowledge workers, other), retention
-window lengths and whether users can change them, voice provider, LLM
+**OPEN:** target user (students, knowledge workers, other), voice provider, LLM
 provider and key model (section 8), whether the overlay replaces or
 accompanies the Now/You/Back panels (section 9), which window-layout
 actions ship in v1.
@@ -127,14 +126,16 @@ placeholder apps. Everything else stays open and is reported.
 
 ## 7. Storage: sliding windows
 
-Proposed tiers (all lengths are starting guesses, tunable, in the same
-spirit as `SWITCH_WINDOW_MS`):
+Decided 2026-10-09 (founder): 12 months for rollups and sessions, with
+a user-adjustable setting for sessions (shorten, never silently
+lengthen). Lengths are still starting values, tunable, in the same
+spirit as `SWITCH_WINDOW_MS`:
 
 | Data | Window | Notes |
 |---|---|---|
 | Raw `events` | 30 days | Existing (§4.2) |
-| Daily rollups | OPEN (proposed 12 months) | Existing table; feeds decay scoring |
-| Session snapshots | OPEN (proposed 12 months, user-adjustable) | Replaces "kept indefinitely" |
+| Daily rollups | 12 months | Existing table; feeds decay scoring |
+| Session snapshots | 12 months default, user-adjustable | Replaces "kept indefinitely" |
 
 Three consequences:
 
